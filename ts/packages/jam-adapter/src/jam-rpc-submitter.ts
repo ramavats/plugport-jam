@@ -109,7 +109,7 @@ export class JamRpcSubmitter implements Submitter {
 
     async shardState(shard: Bytes) {
         const s = await this.readShard(shard);
-        return s ? { seq: s.seq, root: s.root } : null;
+        return s ? { seq: s.seq, root: s.root, signer: s.signer } : null;
     }
 
     /**

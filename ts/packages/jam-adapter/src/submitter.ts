@@ -18,11 +18,18 @@ export type SubmitResult =
     /** Didn't land this time (not guaranteed, timed out, ...): resubmit the same batch. */
     | { status: 'retry'; reason: string };
 
+export interface ShardState {
+    seq: bigint;
+    root: Bytes;
+    /** The key that owns the shard, if the submitter can read it. */
+    signer?: Bytes;
+}
+
 export interface Submitter {
     /** Resolves when the batch is committed on-chain or can't be. */
     submit(batch: SignedBatch): Promise<SubmitResult>;
-    /** The committed `{seq, root}` for a shard, or null if unclaimed. */
-    shardState(shard: Bytes): Promise<{ seq: bigint; root: Bytes } | null>;
+    /** The committed state of a shard, or null if unclaimed. */
+    shardState(shard: Bytes): Promise<ShardState | null>;
 }
 
 export interface ShardRecord {
@@ -90,7 +97,7 @@ export class SimulatedJam implements Submitter {
 
     async shardState(shard: Bytes) {
         const s = this.shards.get(toHex(shard));
-        return s ? { seq: s.seq, root: s.root } : null;
+        return s ? { seq: s.seq, root: s.root, signer: s.signer } : null;
     }
 
     /** The full stored entry, as the service keeps it under "shard/<id>". */

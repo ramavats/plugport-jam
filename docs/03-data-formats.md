@@ -133,6 +133,17 @@ When refine rejects a batch, it pads its exports with empty segments up to the c
 
 Rejection codes: `1` malformed, `2` wrong service id, `3` bad signature, `4` invalid proof, `5` root mismatch, `6` limit exceeded, `7` export failed.
 
+## Replica store (gateway disk, not on-chain)
+
+One directory per shard, written by `ts/packages/jam-adapter/src/replica-store.ts`.
+
+- `snapshot`: `"PPS1" ‖ shard [32] ‖ seq u64 ‖ root [32] ‖ count u32 ‖ (u32-prefixed key, u32-prefixed value)* ‖ H(everything before)`. The committed state at `seq`; absent means seq 0, the empty shard.
+- `wal-<seq>.log`: records since that snapshot. Each is `len u32 ‖ type u8 ‖ body ‖ H(type ‖ body)[0..8]`. Types: `0` shard id (always first), `1` the ops of one `batchWrite` (`count u32 ‖ (tag u8, key, value?)*`, as in the batch body), `2` a signed batch payload, exactly as submitted.
+
+Writes: ops records are synced before the write is acked, and a batch's record is synced before it is submitted, so a batch is never signed twice with the same seq. Replay: ops records followed by a batch record are covered by it; ops after the last batch record are the batch that was open. A record that fails its check ends the log (a torn write from a crash) and is truncated.
+
+Checkpoints (every 64 committed batches, at 64 MiB of WAL, and on close) write the new WAL, then rename the new snapshot into place, then delete the old WAL. A crash between steps leaves the old pair or the new pair intact.
+
 ## Service state
 
 | Key | Value |

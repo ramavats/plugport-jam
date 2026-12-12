@@ -5,13 +5,17 @@
 // batch per slot. Batches go to JAM one at a time, in seq order. See
 // docs/01-architecture.md.
 //
-// Phase 0 scope: one shard per adapter, in-memory replica, no write-ahead log.
+// One shard per adapter. The replica lives in memory; with `dataDir` set it
+// is also kept on disk (snapshot plus write-ahead log, see replica-store.ts)
+// so a restarted gateway resumes its shard.
 
-import { type Bytes, ZERO, eq, hash, shardId, utf8 } from './bytes.js';
-import { type BatchOp, LIMITS, type SignedBatch, signBatch } from './batch.js';
+import { ed25519 } from '@noble/curves/ed25519';
+import { type Bytes, ZERO, eq, hash, shardId, toHex, utf8 } from './bytes.js';
+import { type BatchOp, LIMITS, type SignedBatch, signBatch, signedFromPayload } from './batch.js';
 import type { DiagnosticAdapter, KVAdapter, KVEntry, ScanOptions } from './kv-types.js';
+import { type RecoveredState, ReplicaStore } from './replica-store.js';
 import { type Proof, SparseMerkleTree, verifyProof } from './smt.js';
-import type { Submitter } from './submitter.js';
+import type { ShardState, Submitter } from './submitter.js';
 
 export type AckMode = 'local' | 'anchored';
 
@@ -43,6 +47,16 @@ export interface JamAdapterOptions {
     /** Resubmissions of one batch before the adapter halts. */
     maxRetries?: number;
     retryDelayMs?: number;
+    /**
+     * Directory for this shard's replica store. With it, writes are on disk
+     * before they are acked and the adapter can reopen a shard that already
+     * has state on-chain. Without it the replica is memory-only.
+     */
+    dataDir?: string;
+    /** Checkpoint (snapshot + fresh WAL) after this many committed batches. Default 64. */
+    checkpointEveryBatches?: number;
+    /** ... or once the WAL is this large. Default 64 MiB. */
+    checkpointWalBytes?: number;
 }
 
 interface Waiter {
@@ -64,6 +78,8 @@ interface SealedBatch {
     signed: SignedBatch;
     tree: SparseMerkleTree;
     waiters: Waiter[];
+    /** Resolves once the batch is in the WAL; it is submitted only after that. */
+    durable: Promise<void>;
 }
 
 export interface ProvenRead {
@@ -78,6 +94,9 @@ export interface ProvenRead {
 
 /** Thrown for every write after a batch is refused on-chain: the replica no longer matches JAM. */
 export class AdapterHaltedError extends Error {}
+
+/** The shard can't be opened from what is on disk and on-chain. */
+export class ReplicaRecoveryError extends Error {}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -107,6 +126,11 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
     private readonly maxGas: number;
     private readonly maxRetries: number;
     private readonly retryDelayMs: number;
+    private readonly signer: Bytes;
+    private readonly ckptEvery: number;
+    private readonly ckptBytes: number;
+    private store: ReplicaStore | null = null;
+    private sinceCheckpoint = 0;
 
     // Replica
     private data = new Map<string, Buffer>();
@@ -116,6 +140,8 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
 
     // Chain view
     private anchoredTree = SparseMerkleTree.empty();
+    /** Committed key/values, kept only with a replica store (for snapshots). Shares value buffers with `data`. */
+    private anchoredData: Map<string, Buffer> | null = null;
     private anchoredSeq = 0n;
     private nextSeq = 1n;
 
@@ -136,24 +162,107 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         this.maxGas = opts.maxRefineGas ?? 800_000_000;
         this.maxRetries = opts.maxRetries ?? 5;
         this.retryDelayMs = opts.retryDelayMs ?? 1000;
+        this.signer = ed25519.getPublicKey(opts.signingSeed);
+        this.ckptEvery = opts.checkpointEveryBatches ?? 64;
+        this.ckptBytes = opts.checkpointWalBytes ?? 64 * 1024 * 1024;
     }
 
     /**
-     * Open an adapter for a shard. A shard that already has state on-chain
-     * can't be opened yet: rebuilding the replica from DA or a peer snapshot
-     * is phase 4.
+     * Open an adapter for a shard. A shard with state on-chain opens only
+     * from a replica store (`dataDir`) whose contents reach the chain's seq
+     * and match its root: this gateway's own, or a snapshot copied from a
+     * peer. Rebuilding from DA alone is phase 4.
      */
     static async open(opts: JamAdapterOptions): Promise<JamAdapter> {
         const a = new JamAdapter(opts);
         const onChain = await opts.submitter.shardState(a.shard);
-        if (onChain && !eq(onChain.root, ZERO)) {
-            throw new Error(`shard "${opts.shardName}" already has state at seq ${onChain.seq}; replica sync is not implemented yet`);
+        if (onChain?.signer && !eq(onChain.signer, a.signer)) {
+            throw new ReplicaRecoveryError(
+                `shard "${opts.shardName}" is written by another key (${toHex(onChain.signer).slice(0, 16)}...), not this gateway's (${toHex(a.signer).slice(0, 16)}...)`,
+            );
         }
-        if (onChain) {
+        if (opts.dataDir) {
+            const { store, recovered } = await ReplicaStore.open(opts.dataDir, a.shard);
+            a.store = store;
+            try {
+                a.recover(recovered, onChain);
+            } catch (e) {
+                await store.close();
+                throw e;
+            }
+        } else if (onChain && !eq(onChain.root, ZERO)) {
+            throw new ReplicaRecoveryError(
+                `shard "${opts.shardName}" already has state at seq ${onChain.seq}; open it with the dataDir that holds its replica`,
+            );
+        } else if (onChain) {
             a.anchoredSeq = onChain.seq;
             a.nextSeq = onChain.seq + 1n;
         }
         return a;
+    }
+
+    /**
+     * Rebuild the replica from the store: snapshot, then sealed batches, then
+     * the batch that was open. The state at the chain's seq must match the
+     * chain's root. Sealed batches past it are resubmitted as they are.
+     */
+    private recover(rec: RecoveredState, chain: ShardState | null): void {
+        const fail = (m: string) => new ReplicaRecoveryError(`shard "${this.opts.shardName}": ${m}`);
+        const data = new Map<string, Buffer>(rec.snapshot?.entries ?? []);
+        let tree = SparseMerkleTree.empty();
+        for (const [k, v] of data) tree = tree.put(hash(utf8(k)), hash(v));
+        const snapSeq = rec.snapshot?.seq ?? 0n;
+        if (rec.snapshot && !eq(tree.root, rec.snapshot.root)) throw fail('snapshot contents do not match its root');
+
+        const chainSeq = chain?.seq ?? 0n;
+        const chainRoot = chain?.root ?? ZERO;
+        if (chainSeq < snapSeq) {
+            throw fail(`local snapshot is at seq ${snapSeq} but the chain is at ${chainSeq} (different service or chain?)`);
+        }
+        let anchored: { tree: SparseMerkleTree; data: Map<string, Buffer> } | null = chainSeq === snapSeq ? { tree, data: new Map(data) } : null;
+        const pending: SealedBatch[] = [];
+        let next = snapSeq + 1n;
+        for (const payload of rec.sealed) {
+            const signed = signedFromPayload(payload);
+            const h = signed.header;
+            if (h.seq !== next) throw fail(`WAL has batch seq ${h.seq} where ${next} was expected`);
+            if (!eq(h.shard, this.shard) || h.serviceId !== this.opts.serviceId) throw fail(`WAL batch seq ${h.seq} is for another shard or service`);
+            if (!eq(h.signer, this.signer)) throw fail(`WAL batch seq ${h.seq} was signed by another key; start with the same signing seed`);
+            if (!eq(h.prevRoot, tree.root)) throw fail(`WAL batch seq ${h.seq} does not follow from the state before it`);
+            for (const op of signed.ops) {
+                applyToMap(data, op);
+                tree = applyToTree(tree, op);
+            }
+            if (!eq(h.newRoot, tree.root)) throw fail(`WAL batch seq ${h.seq} does not produce its declared root`);
+            if (h.seq === chainSeq) anchored = { tree, data: new Map(data) };
+            if (h.seq > chainSeq) pending.push({ signed, tree, waiters: [], durable: Promise.resolve() });
+            next++;
+        }
+        if (!anchored) {
+            throw fail(`the chain is at seq ${chainSeq} but the local replica only reaches ${next - 1n}; it needs a newer snapshot`);
+        }
+        if (!eq(anchored.tree.root, chainRoot)) {
+            throw fail(`local state at seq ${chainSeq} does not match the chain's root; the replica diverged`);
+        }
+
+        this.data = data;
+        this.dirty = true;
+        this.tree = tree;
+        this.anchoredTree = anchored.tree;
+        this.anchoredData = anchored.data;
+        this.anchoredSeq = chainSeq;
+        this.nextSeq = next;
+        this.queue = pending;
+        if (rec.openOps.length > 0) {
+            // Re-open the batch that was open, with proofs against the current tree.
+            const batch = this.ensureOpen();
+            for (const op of rec.openOps) {
+                this.apply(op, batch);
+                batch.bytes += opBytes(op) + PROOF_BUDGET;
+                batch.gas += GAS.perOp + GAS.perByte * opBytes(op);
+            }
+        }
+        if (this.queue.length > 0) this.kick();
     }
 
     // ---- Reads (replica) ----
@@ -263,9 +372,17 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         batch.bytes += size;
         batch.gas += gas;
 
-        if (this.ack === 'anchored') {
-            await new Promise<void>((resolve, reject) => batch.waiters.push({ resolve, reject }));
+        const committed = this.ack === 'anchored' ? new Promise<void>((resolve, reject) => batch.waiters.push({ resolve, reject })) : null;
+        committed?.catch(() => {}); // awaited below, unless the WAL write fails first
+        if (this.store) {
+            try {
+                await this.store.appendOps(ops);
+            } catch (e) {
+                this.halt(`could not write the WAL: ${(e as Error).message}`, 'store');
+                throw this.halted;
+            }
         }
+        if (committed) await committed;
     }
 
     /** Seal the open batch and wait until everything submitted so far is committed. */
@@ -276,8 +393,15 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         if (this.halted) throw this.halted;
     }
 
+    /** Flush, then checkpoint and close the replica store. */
     async close(): Promise<void> {
-        await this.flush();
+        try {
+            await this.flush();
+            if (this.store) await this.checkpoint();
+        } finally {
+            await this.store?.close();
+            this.store = null;
+        }
     }
 
     // ---- Diagnostics ----
@@ -311,7 +435,7 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         if (op.op === 'put') {
             this.tree = this.tree.put(kh, hash(op.value));
             if (!this.data.has(key)) this.dirty = true;
-            this.data.set(key, Buffer.from(op.value));
+            this.data.set(key, asBuffer(op.value));
         } else {
             this.tree = this.tree.delete(kh);
             if (this.data.delete(key)) this.dirty = true;
@@ -344,8 +468,19 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
             b.ops,
             b.proofs,
         );
-        this.queue.push({ signed, tree: this.tree, waiters: b.waiters });
+        const durable = this.store ? this.store.appendSealed(signed.payload) : Promise.resolve();
+        durable.catch(() => {}); // handled in pump()
+        this.queue.push({ signed, tree: this.tree, waiters: b.waiters, durable });
         this.kick();
+    }
+
+    private checkpoint(): Promise<void> {
+        this.sinceCheckpoint = 0;
+        return this.store!.checkpoint(
+            { seq: this.anchoredSeq, root: this.anchoredTree.root, entries: this.anchoredData! },
+            this.queue.map((q) => q.signed.payload),
+            this.open?.ops ?? [],
+        );
     }
 
     private kick(): void {
@@ -361,6 +496,12 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
     private async pump(): Promise<void> {
         while (this.queue.length > 0 && !this.halted) {
             const batch = this.queue[0]!;
+            try {
+                await batch.durable;
+            } catch (e) {
+                this.halt(`could not write the WAL: ${(e as Error).message}`, 'store');
+                break;
+            }
             let attempt = 0;
             for (;;) {
                 const res = await this.opts.submitter.submit(batch.signed);
@@ -368,7 +509,11 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
                     this.queue.shift();
                     this.anchoredTree = batch.tree;
                     this.anchoredSeq = res.seq;
+                    if (this.anchoredData) for (const op of batch.signed.ops) applyToMap(this.anchoredData, op);
                     batch.waiters.forEach((w) => w.resolve());
+                    if (this.store && (++this.sinceCheckpoint >= this.ckptEvery || this.store.walBytes >= this.ckptBytes)) {
+                        this.checkpoint().catch((e) => this.halt(`checkpoint failed: ${(e as Error).message}`, 'store'));
+                    }
                     break;
                 }
                 if (res.status === 'retry' && attempt < this.maxRetries) {
@@ -382,8 +527,10 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         }
     }
 
-    private halt(reason: string): void {
-        this.halted = new AdapterHaltedError(`JAM adapter halted, replica diverged from chain. ${reason}`);
+    private halt(reason: string, cause: 'chain' | 'store' = 'chain'): void {
+        if (this.halted) return;
+        const what = cause === 'chain' ? 'replica diverged from chain' : 'replica store failed';
+        this.halted = new AdapterHaltedError(`JAM adapter halted, ${what}. ${reason}`);
         const err = this.halted;
         for (const b of this.queue) b.waiters.forEach((w) => w.reject(err));
         this.queue = [];
@@ -413,6 +560,20 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         }
         return lo;
     }
+}
+
+function asBuffer(b: Uint8Array): Buffer {
+    return Buffer.from(b.buffer, b.byteOffset, b.byteLength);
+}
+
+function applyToMap(data: Map<string, Buffer>, op: BatchOp): void {
+    const key = new TextDecoder().decode(op.key);
+    if (op.op === 'put') data.set(key, asBuffer(op.value));
+    else data.delete(key);
+}
+
+function applyToTree(tree: SparseMerkleTree, op: BatchOp): SparseMerkleTree {
+    return op.op === 'put' ? tree.put(hash(op.key), hash(op.value)) : tree.delete(hash(op.key));
 }
 
 function prefixEnd(prefix: string): string {

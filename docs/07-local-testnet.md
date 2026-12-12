@@ -128,7 +128,7 @@ cd gateway && npx pnpm@9.15.0 install --filter "@plugport/server..."
 cd packages/server
 HOST=127.0.0.1 HTTP_PORT=18080 WIRE_PORT=27117 \
 JAM_RPC_URL=ws://localhost:19800 JAM_SERVICE_ID=<id> JAM_SIGNING_SEED=<64 hex> \
-JAM_SHARD=gateway-$(date +%s) JAM_PROOF_API=true npx tsx src/index.ts
+JAM_DATA_DIR=../../../.local/jam-data JAM_PROOF_API=true npx tsx src/index.ts
 # in ts/packages/jam-adapter:
 npx tsx scripts/gateway-e2e.ts
 ```
@@ -137,8 +137,9 @@ npx tsx scripts/gateway-e2e.ts
 |---|---|
 | `JAM_RPC_URL` | Node RPC; turns the JAM backend on |
 | `JAM_SERVICE_ID` | plugport-kv service id |
-| `JAM_SIGNING_SEED` | Batch-signing ed25519 seed; required when `NODE_ENV=production`, otherwise a throwaway key with a warning |
-| `JAM_SHARD` | Shard name. It must be new until replica sync exists: the adapter can't yet rebuild its replica from chain + DA after a restart |
+| `JAM_SIGNING_SEED` | Batch-signing ed25519 seed. Required when `NODE_ENV=production`. Otherwise, with `JAM_DATA_DIR`, a development key kept in `<dir>/dev-signing-seed` (mode 600); without it, a throwaway key |
+| `JAM_DATA_DIR` | Where the shard's replica store lives (`<dir>/shard-<id>/`: snapshot plus write-ahead log). With it, writes are on disk before they are acked and a restart reopens the shard. Without it the replica is memory-only |
+| `JAM_SHARD` | Shard name. Default: the one kept in `<dir>/shard-name`, or a new shard per start when memory-only |
 | `JAM_AUTHORIZER`, `JAM_ACK` | Authorizer code hash (default: the null authorizer); `local` or `anchored` |
 | `JAM_PROOF_API=true` | Enables `/keys` and `/proof`. They read raw storage keys with no collection ACLs, so they're refused when `NODE_ENV=production` |
 
@@ -154,5 +155,21 @@ Both are fixed in `gateway/`:
 2. **`countDocuments()` returned 0.** Drivers send it as an aggregate with `$group`, which the aggregate handlers (wire and HTTP) skipped. New `aggregation-group.ts` implements `$group`: `_id` as a constant, `"$path"` or an object of those, with `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$count`. Expressions and other operators get an error reply rather than a wrong answer (on the wire, an `ok: 0` reply, not a dropped connection).
 
 Verification: the full server suite passed (50 files, 549 tests) eslint is clean, and the real MongoDB driver against the patched gateway passed insertMany(200), `countDocuments` (plain, filtered, limited, empty), `$group`, and an error for an unsupported operator.
+
+### Restarts (2026-12-12)
+
+With `JAM_DATA_DIR` set, the adapter keeps a snapshot of the committed state and a write-ahead log of everything after it (format in `03-data-formats.md`). On start it rebuilds the replica from them and checks the state at the chain's seq against the chain's root; sealed batches the chain doesn't have yet are resubmitted unchanged. `ack: local` now means the write is on disk.
+
+`scripts/restart-e2e.ts write|check <collection> <n>` drives it through the MongoDB driver. Results on service 4:
+
+| Case | Result |
+|---|---|
+| `kill -9` with 70 acked docs not yet on-chain (one batch sealed and submitted, one still open) | Resumed at seq 1: the sealed batch had landed while the gateway was down, so it was recognised, not resent. The open batch was resealed as seq 2 and committed. All 70 docs present, root matches chain, proofs verify |
+| `SIGTERM` with one batch pending | Shutdown waited for seq 3 to commit, then checkpointed: 8.8 KB snapshot, 45-byte WAL |
+| Restart from that snapshot | Resumed at seq 3, 183 keys; every collection intact and verified; `gateway-e2e.ts` passes on top |
+
+The adapter refuses to open, with a reason, when it can't match local state to the chain: no local state for a shard that has some, a different signing key, the chain behind the snapshot (different chain or service), a corrupted snapshot, or another shard's directory. A snapshot copied from another replica works as a starting point, since it's checked the same way.
+
+Not covered yet: rebuilding from DA alone (phase 4), and recovering after a batch is refused (the WAL still holds it; today the operator moves the directory aside, losing the unconfirmed writes).
 
 The gateway's full unit suite passes (537 tests). A different file fails on each full run with a 10 s `beforeAll` timeout under parallel load on WSL, and passes when run alone.

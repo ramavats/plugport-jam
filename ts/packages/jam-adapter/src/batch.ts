@@ -157,6 +157,12 @@ export function decodeBatch(payload: Bytes): DecodedBatch {
     };
 }
 
+/** Rebuild a SignedBatch from its payload, e.g. one read back from the WAL. */
+export function signedFromPayload(payload: Bytes): SignedBatch {
+    const d = decodeBatch(payload);
+    return { header: d.header, ops: d.ops, payload, record: d.record, recordHash: hash(d.record), segmentCount: segmentCount(d.record.length) };
+}
+
 export function verifySignature(b: DecodedBatch): boolean {
     try {
         return ed25519.verify(b.signature, signingDigest(b.body), b.header.signer, { zip215: false });

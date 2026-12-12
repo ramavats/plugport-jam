@@ -6,3 +6,8 @@ dist/
 .tools/
 .local/
 gateway/
+
+# Private notes, kept out of the repo
+product.md
+pitch.md
+docs/02-implementation-plan.md

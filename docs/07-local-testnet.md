@@ -156,7 +156,7 @@ Both are fixed in `gateway/`:
 1. **insertMany of more than 21 documents failed** with "Document nesting exceeds maximum depth of 20". `wire-server.ts` had `documents.map(normalizeDocument)`, and `map` passed each document's index as `depth`. Now `map((doc) => normalizeDocument(doc))`.
 2. **`countDocuments()` returned 0.** Drivers send it as an aggregate with `$group`, which the aggregate handlers (wire and HTTP) skipped. New `aggregation-group.ts` implements `$group`: `_id` as a constant, `"$path"` or an object of those, with `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$count`. Expressions and other operators get an error reply rather than a wrong answer (on the wire, an `ok: 0` reply, not a dropped connection).
 
-Verification: the full server suite passed (50 files, 549 tests) eslint is clean, and the real MongoDB driver against the patched gateway passed insertMany(200), `countDocuments` (plain, filtered, limited, empty), `$group`, and an error for an unsupported operator.
+Verification: the full server suite passed (50 files, 549 tests), eslint is clean, and the real MongoDB driver against the patched gateway passed insertMany(200), `countDocuments` (plain, filtered, limited, empty), `$group`, and an error for an unsupported operator.
 
 ### PlugPort's test suites on JAM (2026-12-12)
 

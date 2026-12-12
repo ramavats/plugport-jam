@@ -140,6 +140,8 @@ npx tsx scripts/gateway-e2e.ts
 | `JAM_SIGNING_SEED` | Batch-signing ed25519 seed. Required when `NODE_ENV=production`. Otherwise, with `JAM_DATA_DIR`, a development key kept in `<dir>/dev-signing-seed` (mode 600); without it, a throwaway key |
 | `JAM_DATA_DIR` | Where the shard's replica store lives (`<dir>/shard-<id>/`: snapshot plus write-ahead log). With it, writes are on disk before they are acked and a restart reopens the shard. Without it the replica is memory-only |
 | `JAM_SHARD` | Shard name. Default: the one kept in `<dir>/shard-name`, or a new shard per start when memory-only |
+| `JAM_COLLECTIONS` | Only these collections go to JAM (`orders,audit_*`: names, or prefixes ending in `*`); the rest stay on the Monad or in-memory backend. Unset: everything goes to JAM |
+| `JAM_MIGRATE=true` | With `JAM_COLLECTIONS`: data of a JAM collection still on the other backend is moved to JAM at startup (copied, then deleted there). Without it, startup refuses rather than hide that data |
 | `JAM_AUTHORIZER`, `JAM_ACK` | Authorizer code hash (default: the null authorizer); `local` or `anchored` |
 | `JAM_PROOF_API=true` | Enables `/keys` and `/proof`. They read raw storage keys with no collection ACLs, so they're refused when `NODE_ENV=production` |
 
@@ -155,6 +157,12 @@ Both are fixed in `gateway/`:
 2. **`countDocuments()` returned 0.** Drivers send it as an aggregate with `$group`, which the aggregate handlers (wire and HTTP) skipped. New `aggregation-group.ts` implements `$group`: `_id` as a constant, `"$path"` or an object of those, with `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$count`. Expressions and other operators get an error reply rather than a wrong answer (on the wire, an `ok: 0` reply, not a dropped connection).
 
 Verification: the full server suite passed (50 files, 549 tests) eslint is clean, and the real MongoDB driver against the patched gateway passed insertMany(200), `countDocuments` (plain, filtered, limited, empty), `$group`, and an error for an unsupported operator.
+
+### Per-collection routing (2026-12-12)
+
+`storage/backend-router.ts` (`BackendRouter`) sits under the privacy `RoutingAdapter` as its public store: `doc:` and `idx:` keys of JAM collections go to JAM, everything else (other collections, all `meta:` and `analytics:` keys, so collection metadata too) to the other backend. Scans and counts that span both are merged in key order. A write that touches both is atomic on each but not across them; DocumentStore never does that, since a document and its index entries share a collection.
+
+Live on service 6 with `JAM_COLLECTIONS="orders_*,routed"` and the in-memory backend: `routed` documents were on JAM and verified against the chain root after the restart; `plain` had no keys on JAM; `gateway-e2e.ts` (collection `orders_<ts>`) passed. `JAM_MIGRATE` is covered by unit tests (450 documents and their index entries moved, counts and queries unchanged); it hasn't run against Monad.
 
 ### Shard ownership (2026-12-12)
 

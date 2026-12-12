@@ -11,6 +11,11 @@ jam-pvm-common = { version = "0.2.0", default-features = false, features = ["ser
 jam-types = { version = "0.2.0", default-features = false }
 polkavm-derive = { version = "0.38.0", default-features = false }
 
+[features]
+# Measurement build: logs accumulate gas through the node's logging host call.
+# Never deploy it for real use; logging costs gas.
+gas-log = ["jam-pvm-common/logging"]
+
 [package.metadata.jam]
 type = "service"
 name = "plugport-kv"

@@ -34,10 +34,10 @@ await orders.insertOne({ _id: 'o-1', customer: 'alice', total: 42, items: ['book
 await orders.insertMany(Array.from({ length: 50 }, (_, i) => ({ _id: `o-bulk-${i}`, customer: `c${i % 5}`, total: i })));
 await orders.updateOne({ _id: 'o-1' }, { $set: { total: 45, status: 'paid' } });
 await orders.deleteOne({ _id: 'o-bulk-0' });
-// Not countDocuments(): the driver runs it as an aggregate with $group, which
-// the gateway's aggregate handler ignores (it returns the matched documents
-// unchanged), so the count comes back as 0. Gateway issue, any backend.
-const count = (await orders.find({}).toArray()).length;
+// countDocuments() runs as an aggregate with $group (gateway support added
+// 2026-12-12); find() exercises the scan path too.
+const count = await orders.countDocuments({});
+if ((await orders.find({}).toArray()).length !== count) throw new Error('find and countDocuments disagree');
 const alice = await orders.findOne({ customer: 'alice' });
 console.log(`wire ops done in ${Date.now() - t0} ms: ${count} orders, alice total ${alice?.total} (${alice?.status})`);
 if (count !== 50 || alice?.total !== 45) throw new Error('unexpected query results');

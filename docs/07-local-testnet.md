@@ -96,6 +96,23 @@ Why not `jamt item`: it always declares zero exports, and our refine exports the
 - **JIP-2 methods** used here all work as specified: `parameters`, `bestBlock`, `finalizedBlock`, `parent`, `stateRoot`, `beefyRoot`, `serviceData`, `serviceValue`, `submitWorkPackage`, `workPackageStatus`, `workReport`.
 - **`jamt create-service --raw`** prints the new service id in hex. v0.2.0's `jamt item` also gained `--exports`, but it can't sign or build our batches, so the adapter uses its own packages.
 
+## Accumulate gas (2026-12-12)
+
+Measured with a build that logs `gas()` from accumulate (`--features gas-log`, deployed separately as service 5; never use it for real traffic). Run with `SERVICE_ID=<id> npx tsx scripts/measure-acc-gas.ts`, then `grep plugport-gas .local/testnet.log`.
+
+| Case | `apply` | Accumulate body | Total per item |
+|---|---|---|---|
+| Claim a new shard | 11,935 | 36,568 | ~41,800 |
+| Update, small batch | 17,834 | 42,467 | ~47,700 |
+| Update, 1,000-op batch | 17,834 | 42,467 | ~47,700 |
+| Batch rejected in refine | 267 | 22,382 | ~27,600 |
+| Stale seq, refused in accumulate | 14,583 | 39,060 | ~44,300 |
+| Two shards in one block | ~11,900 each | 66,511 for both | ~36,000 each |
+
+"Total" is the requested limit minus gas left at exit; about 5,200 goes to program start-up before our code runs, and `checkpoint` costs 151. Accumulate cost doesn't depend on batch size: refine's output is a fixed-size summary.
+
+**Default changed from the protocol maximum (10,000,000) to 200,000 per item**, about 4× the worst case measured. This matters for packing: a package's work items share the 10M accumulate limit, so at the maximum only one item fits per package; at 200k up to 16 can (the item limit). Retested on the real gateway and on service 5: every case commits, with about 150k gas left over. The service's minimum item gas is 10,000 as deployed by `jamt`.
+
 ## The PlugPort gateway on JAM
 
 `gateway/` is a copy of the production gateway (an exact export of prod commit `0614e82`, in its own git repo, ignored by this one). The production repo is never modified. The copy gains:
@@ -129,9 +146,13 @@ npx tsx scripts/gateway-e2e.ts
 
 Batch payloads from the gateway are mostly proofs (about 0.5 KB per op), so a 52-document write is 64 KB of payload but only 3 exported segments.
 
-### Gateway bugs found (both also in production)
+### Gateway bugs found, and fixed (2026-12-12)
 
-1. **insertMany of more than 21 documents fails** with "Document nesting exceeds maximum depth of 20". `wire-server.ts:776` has `documents.map(normalizeDocument)`, and `map` passes each document's index as `depth`. Fixed in the copy (`map((doc) => normalizeDocument(doc))`) with a regression test. Production has the same line.
-2. **`countDocuments()` returns 0.** Drivers send it as an aggregate with `$group`. The aggregate handler doesn't implement `$group` and silently returns the matched documents, so the driver reads a missing count. `$count` and the `count` command work. Not changed in the copy.
+Both are fixed in `gateway/`:
+
+1. **insertMany of more than 21 documents failed** with "Document nesting exceeds maximum depth of 20". `wire-server.ts` had `documents.map(normalizeDocument)`, and `map` passed each document's index as `depth`. Now `map((doc) => normalizeDocument(doc))`.
+2. **`countDocuments()` returned 0.** Drivers send it as an aggregate with `$group`, which the aggregate handlers (wire and HTTP) skipped. New `aggregation-group.ts` implements `$group`: `_id` as a constant, `"$path"` or an object of those, with `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$count`. Expressions and other operators get an error reply rather than a wrong answer (on the wire, an `ok: 0` reply, not a dropped connection).
+
+Verification: the full server suite passed (50 files, 549 tests) eslint is clean, and the real MongoDB driver against the patched gateway passed insertMany(200), `countDocuments` (plain, filtered, limited, empty), `$group`, and an error for an unsupported operator.
 
 The gateway's full unit suite passes (537 tests). A different file fails on each full run with a 10 s `beforeAll` timeout under parallel load on WSL, and passes when run alone.

@@ -32,10 +32,19 @@ export interface JamRpcSubmitterOptions {
     inlineMaxBytes?: number;
     /** Size of each extrinsic chunk when a batch travels in extrinsics. */
     extrinsicChunkBytes?: number;
-    /** Accumulate gas per item. Defaults to the protocol maximum. */
+    /**
+     * Accumulate gas per work item. Default 200k: measured use is at most
+     * ~48k per item on PolkaJAM v0.2.0 and doesn't depend on batch size
+     * (docs/07). Asking for the protocol maximum (10M) would leave room for
+     * only one item per package, since a package's items share that limit.
+     * Must be at least the service's minimum item gas (10k as deployed by jamt).
+     */
     accumulateGas?: bigint;
     log?: (msg: string) => void;
 }
+
+/** See JamRpcSubmitterOptions.accumulateGas. */
+export const DEFAULT_ACCUMULATE_GAS = 200_000n;
 
 export interface ShardOnChain {
     seq: bigint;
@@ -143,7 +152,7 @@ export class JamRpcSubmitter implements Submitter {
                     service: this.o.serviceId,
                     codeHash,
                     refineGasLimit: BigInt(params.max_refine_gas),
-                    accumulateGasLimit: this.o.accumulateGas ?? BigInt(params.max_accumulate_gas),
+                    accumulateGasLimit: this.o.accumulateGas ?? DEFAULT_ACCUMULATE_GAS,
                     exportCount: batch.segmentCount,
                     payload,
                     extrinsics,

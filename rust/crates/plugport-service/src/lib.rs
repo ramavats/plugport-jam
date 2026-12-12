@@ -75,6 +75,8 @@ impl Service for PlugPortKv {
     }
 
     fn accumulate(_slot: Slot, _service_id: ServiceId, _item_count: usize) -> Option<Hash> {
+        #[cfg(feature = "gas-log")]
+        let entry_gas = acc::gas();
         let mut store = HostStorage;
         let mut last_committed = None;
         for item in acc::accumulate_items() {
@@ -84,11 +86,32 @@ impl Service for PlugPortKv {
             let Ok(output) = &record.result else {
                 continue; // refine panicked, ran out of gas, or exported the wrong count
             };
-            if let Outcome::Committed { record_hash, .. } = apply(&mut store, output) {
+            #[cfg(feature = "gas-log")]
+            let before = acc::gas();
+            let outcome = apply(&mut store, output);
+            #[cfg(feature = "gas-log")]
+            let after_apply = acc::gas();
+            if let Outcome::Committed { record_hash, .. } = outcome {
                 last_committed = Some(record_hash);
                 // Keep this commit even if a later item runs out of gas.
                 acc::checkpoint();
             }
+            #[cfg(feature = "gas-log")]
+            {
+                let after = acc::gas();
+                jam_pvm_common::info!(
+                    target = "plugport-gas",
+                    "item committed={} apply={} checkpoint={}",
+                    last_committed.is_some(),
+                    before - after_apply,
+                    after_apply - after
+                );
+            }
+        }
+        #[cfg(feature = "gas-log")]
+        {
+            let exit_gas = acc::gas();
+            jam_pvm_common::info!(target = "plugport-gas", "accumulate items={} entry_gas={} exit_gas={} body={}", _item_count, entry_gas, exit_gas, entry_gas - exit_gas);
         }
         last_committed
     }

@@ -1,0 +1,13 @@
+[package]
+name = "plugport-vectors"
+description = "Host-only cross-checks against the JAM SDK's own encoders. Not part of the service."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+jam-types = { version = "0.2.0" }
+
+[dev-dependencies]
+hex = "0.4"

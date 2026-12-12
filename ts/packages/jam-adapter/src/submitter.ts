@@ -25,7 +25,7 @@ export interface Submitter {
     shardState(shard: Bytes): Promise<{ seq: bigint; root: Bytes } | null>;
 }
 
-interface ShardRecord {
+export interface ShardRecord {
     seq: bigint;
     root: Bytes;
     signer: Bytes;
@@ -91,5 +91,10 @@ export class SimulatedJam implements Submitter {
     async shardState(shard: Bytes) {
         const s = this.shards.get(toHex(shard));
         return s ? { seq: s.seq, root: s.root } : null;
+    }
+
+    /** The full stored entry, as the service keeps it under "shard/<id>". */
+    shardRecord(shard: Bytes): ShardRecord | undefined {
+        return this.shards.get(toHex(shard));
     }
 }

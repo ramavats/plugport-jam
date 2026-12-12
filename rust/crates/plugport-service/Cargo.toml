@@ -10,3 +10,7 @@ plugport-core = { path = "../plugport-core", default-features = false }
 jam-pvm-common = { version = "0.2.0", default-features = false, features = ["service"] }
 jam-types = { version = "0.2.0", default-features = false }
 polkavm-derive = { version = "0.38.0", default-features = false }
+
+[package.metadata.jam]
+type = "service"
+name = "plugport-kv"

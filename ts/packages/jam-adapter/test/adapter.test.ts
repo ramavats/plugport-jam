@@ -110,3 +110,15 @@ describe('JamAdapter', () => {
         await expect(late.put('z', b('3'))).rejects.toThrow(AdapterHaltedError);
     });
 });
+
+describe('JamAdapter payload budget', () => {
+    it('splits batches by size and refuses one write larger than a batch', async () => {
+        const jam = new SimulatedJam(SERVICE);
+        const kv = await JamAdapter.open({ serviceId: SERVICE, shardName: 's', signingSeed: seed(7), submitter: jam, batchWindowMs: 5, maxPayloadBytes: 20_000 });
+        for (let i = 0; i < 6; i++) await kv.put(`doc:${i}`, Buffer.alloc(5_000, 1));
+        await kv.flush();
+        // ~6.7 KB budget per write, 20 KB per batch: two writes per batch.
+        expect((await jam.shardState(kv.shard))?.seq).toBe(3n);
+        await expect(kv.put('huge', Buffer.alloc(30_000))).rejects.toThrow(/one batch holds/);
+    });
+});

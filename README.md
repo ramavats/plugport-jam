@@ -13,6 +13,7 @@ Status: early build, not deployed. The production PlugPort repo is untouched; th
 | [docs/04-security-model.md](docs/04-security-model.md) | Trust assumptions, threats, mitigations |
 | [docs/05-operations-and-economics.md](docs/05-operations-and-economics.md) | Coretime, DA expiry, replicas, monitoring |
 | [docs/06-risks-and-open-questions.md](docs/06-risks-and-open-questions.md) | What could sink this, and what is still undecided |
+| [docs/07-local-testnet.md](docs/07-local-testnet.md) | Building the blob and running it on a local PolkaJAM network |
 
 ## Layout
 
@@ -36,4 +37,4 @@ cd ts/packages/jam-adapter && npm install && npm test
 
 ## Status
 
-Phase 0 is done: the service logic, the JAM wrapper (host build only), and the gateway adapter, tested end-to-end against an in-process simulator. Next is phase 1: build the PVM blob, run a local JAM node, and replace `SimulatedJam` with a real submitter. See the plan for what is deliberately not built yet (replica sync, write-ahead log, multi-shard routing).
+Phase 0 is done. Phase 1 is in progress: the PVM blob builds, the work-package encoder matches `jam-types`, and the real RPC submitter is tested against a mock node. What's left is running it on PolkaJAM v0.2.0 and measuring gas. See the docs.

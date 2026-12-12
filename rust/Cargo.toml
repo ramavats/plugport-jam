@@ -1,9 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/plugport-core", "crates/plugport-service"]
-default-members = ["crates/plugport-core", "crates/plugport-service"]
+members = ["crates/plugport-core", "crates/plugport-service", "crates/plugport-vectors"]
+default-members = ["crates/plugport-core", "crates/plugport-service", "crates/plugport-vectors"]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
 version = "0.1.0"
+
+# Used by `cargo jam-build` for PVM blobs.
+[profile.production]
+inherits = "release"
+lto = true
+codegen-units = 1
+opt-level = 3

@@ -1,0 +1,89 @@
+// JAM work-package encoding (Gray Paper codec, as jam-types 0.2.0 encodes
+// it). Checked byte-for-byte against jam-types by test/package.test.ts.
+
+import { type Bytes, Writer } from './bytes.js';
+
+/** GP variable-length natural. */
+export function natural(x: bigint | number): Bytes {
+    let v = BigInt(x);
+    if (v < 0n) throw new Error('natural: negative');
+    if (v < 128n) return Uint8Array.of(Number(v));
+    for (let l = 1; l < 8; l++) {
+        if (v < 1n << BigInt(7 * (l + 1))) {
+            const out = new Uint8Array(1 + l);
+            const low = v & ((1n << BigInt(8 * l)) - 1n);
+            out[0] = 256 - (1 << (8 - l)) + Number(v >> BigInt(8 * l));
+            for (let i = 0; i < l; i++) out[1 + i] = Number((low >> BigInt(8 * i)) & 0xffn);
+            return out;
+        }
+    }
+    if (v >= 1n << 64n) throw new Error('natural: too large');
+    const out = new Uint8Array(9);
+    out[0] = 0xff;
+    for (let i = 0; i < 8; i++) {
+        out[1 + i] = Number(v & 0xffn);
+        v >>= 8n;
+    }
+    return out;
+}
+
+export interface RefineContext {
+    anchor: Bytes;
+    anchorSlot: number;
+    stateRoot: Bytes;
+    beefyRoot: Bytes;
+    lookupAnchor: Bytes;
+    lookupAnchorSlot: number;
+    lookupAnchorStateRoot: Bytes;
+    /** Work packages that must be reported first (sorted, unique). */
+    prerequisites: Bytes[];
+}
+
+export interface WorkItem {
+    service: number;
+    codeHash: Bytes;
+    refineGasLimit: bigint;
+    accumulateGasLimit: bigint;
+    exportCount: number;
+    payload: Bytes;
+    // Imports and extrinsics: none in phase 1.
+}
+
+export interface WorkPackage {
+    authCodeHost: number;
+    authorizerCodeHash: Bytes;
+    authorizerConfig: Bytes;
+    authorization: Bytes;
+    context: RefineContext;
+    items: WorkItem[];
+}
+
+function blob(w: Writer, b: Bytes): void {
+    w.raw(natural(b.length)).raw(b);
+}
+
+function cmp(a: Bytes, b: Bytes): number {
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+    return 0;
+}
+
+export function encodeWorkPackage(p: WorkPackage): Bytes {
+    const w = new Writer();
+    w.u32(p.authCodeHost).raw(p.authorizerCodeHash);
+    const c = p.context;
+    w.raw(c.anchor).u32(c.anchorSlot).raw(c.stateRoot).raw(c.beefyRoot).raw(c.lookupAnchor).u32(c.lookupAnchorSlot).raw(c.lookupAnchorStateRoot);
+    const prereqs = [...c.prerequisites].sort(cmp);
+    w.raw(natural(prereqs.length));
+    for (const h of prereqs) w.raw(h);
+    blob(w, p.authorization);
+    blob(w, p.authorizerConfig);
+    w.raw(natural(p.items.length));
+    for (const it of p.items) {
+        if (it.exportCount > 0xffff) throw new Error('exportCount exceeds u16');
+        w.u32(it.service).raw(it.codeHash).u64(it.refineGasLimit).u64(it.accumulateGasLimit).u16(it.exportCount);
+        blob(w, it.payload);
+        w.raw(natural(0)); // imports
+        w.raw(natural(0)); // extrinsics
+    }
+    return w.finish();
+}

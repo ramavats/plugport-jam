@@ -27,6 +27,12 @@ export interface JamAdapterOptions {
     /** How long a batch stays open. Defaults to one JAM slot, 6000 ms. */
     batchWindowMs?: number;
     maxOpsPerBatch?: number;
+    /**
+     * Payload budget per batch (body, signature and proofs). Defaults to
+     * 180 KiB, which keeps the encoded work package under the 200 KiB that
+     * PolkaJAM tooling uses. A single batchWrite larger than this is refused.
+     */
+    maxPayloadBytes?: number;
     /** Resubmissions of one batch before the adapter halts. */
     maxRetries?: number;
     retryDelayMs?: number;
@@ -67,11 +73,21 @@ export class AdapterHaltedError extends Error {}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Header (149) and signature (64). */
+const BATCH_OVERHEAD = 213;
+/** depth (2) + bitmap (32) + 48 siblings + terminal (65) + neighbor (65). */
+const PROOF_BUDGET = 2 + 32 + 48 * 32 + 65 + 65;
+
+function opBytes(o: BatchOp): number {
+    return 1 + 4 + o.key.length + (o.op === 'put' ? 4 + o.value.length : 0);
+}
+
 export class JamAdapter implements KVAdapter, DiagnosticAdapter {
     readonly shard: Bytes;
     private readonly ack: AckMode;
     private readonly windowMs: number;
     private readonly maxOps: number;
+    private readonly maxPayload: number;
     private readonly maxRetries: number;
     private readonly retryDelayMs: number;
 
@@ -97,6 +113,7 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         this.ack = opts.ack ?? 'local';
         this.windowMs = opts.batchWindowMs ?? 6000;
         this.maxOps = Math.min(opts.maxOpsPerBatch ?? LIMITS.maxOps, LIMITS.maxOps);
+        this.maxPayload = Math.min(opts.maxPayloadBytes ?? 180 * 1024, LIMITS.maxRecordLen);
         this.maxRetries = opts.maxRetries ?? 5;
         this.retryDelayMs = opts.retryDelayMs ?? 1000;
     }
@@ -204,9 +221,14 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         if (ops.length === 0) return;
         if (ops.length > this.maxOps) throw new Error(`batchWrite of ${ops.length} ops exceeds the ${this.maxOps}-op batch limit`);
 
-        const size = ops.reduce((n, o) => n + 9 + o.key.length + (o.op === 'put' ? 4 + o.value.length : 0), 0);
+        // Upper estimate of what these ops add to the payload: the op itself
+        // plus a proof of at most 48 non-zero siblings (a tree of ~2^48 keys).
+        const size = ops.reduce((n, o) => n + opBytes(o) + PROOF_BUDGET, 0);
+        if (BATCH_OVERHEAD + size > this.maxPayload) {
+            throw new Error(`batchWrite needs about ${size} payload bytes; one batch holds ${this.maxPayload}`);
+        }
         // Keep a batchWrite inside one batch so it stays atomic on-chain.
-        if (this.open && (this.open.ops.length + ops.length > this.maxOps || this.open.bytes + size > LIMITS.maxRecordLen - 1024)) {
+        if (this.open && (this.open.ops.length + ops.length > this.maxOps || this.open.bytes + size > this.maxPayload)) {
             this.seal();
         }
         const batch = this.ensureOpen();
@@ -270,7 +292,7 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
 
     private ensureOpen(): OpenBatch {
         if (!this.open) {
-            const b: OpenBatch = { ops: [], proofs: [], startRoot: this.tree.root, bytes: 0, waiters: [], timer: null };
+            const b: OpenBatch = { ops: [], proofs: [], startRoot: this.tree.root, bytes: BATCH_OVERHEAD, waiters: [], timer: null };
             b.timer = setTimeout(() => {
                 if (this.open === b) this.seal();
             }, this.windowMs);

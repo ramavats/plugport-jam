@@ -98,7 +98,7 @@ offset  field          type
 
 The *record* is `body ‖ signature`. It is what goes to DA and what downstream readers consume. Proofs are only needed for refine and are not exported.
 
-Limits (initial, to be tuned from gas measurements in phase 1):
+Limits (initial, to be tuned from gas measurements in phase 1). In phase 1 the payload travels inside the work package, so the adapter also caps a batch's payload at 180 KiB; see `07-local-testnet.md`.
 
 | Limit | Value |
 |---|---|

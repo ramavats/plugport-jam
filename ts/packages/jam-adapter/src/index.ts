@@ -8,3 +8,6 @@ export { signBatch, decodeBatch, segmentCount, SEGMENT_LEN, LIMITS } from './bat
 export type { BatchOp, SignedBatch } from './batch.js';
 export { shardId, hash, toHex, fromHex } from './bytes.js';
 export type { KVAdapter, KVEntry, ScanOptions } from './kv-types.js';
+export { JamRpcSubmitter } from './jam-rpc-submitter.js';
+export type { JamRpcSubmitterOptions } from './jam-rpc-submitter.js';
+export { JamRpc } from './rpc.js';

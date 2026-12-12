@@ -95,3 +95,43 @@ Why not `jamt item`: it always declares zero exports, and our refine exports the
 - **Authorizer:** the null authorizer, code hash `f8d86b97…2e86`, auth code host 0. Captured from a `jamt item` package through a logging proxy.
 - **JIP-2 methods** used here all work as specified: `parameters`, `bestBlock`, `finalizedBlock`, `parent`, `stateRoot`, `beefyRoot`, `serviceData`, `serviceValue`, `submitWorkPackage`, `workPackageStatus`, `workReport`.
 - **`jamt create-service --raw`** prints the new service id in hex. v0.2.0's `jamt item` also gained `--exports`, but it can't sign or build our batches, so the adapter uses its own packages.
+
+## The PlugPort gateway on JAM
+
+`gateway/` is a copy of the production gateway (an exact export of prod commit `0614e82`, in its own git repo, ignored by this one). The production repo is never modified. The copy gains:
+
+- `packages/server/src/storage/jam-backend.ts`: `LazyJamAdapter` (the KVAdapter; `createStorageAdapter` is synchronous, so the adapter opens in the background and calls wait for it), `jamConfigFromEnv`, and dev routes `GET /api/v1/jam/status`, `/keys` and `/proof`.
+- `createStorageAdapter` in `index.ts` picks it when `JAM_RPC_URL` is set. Monad and in-memory behave as before.
+- `@plugport/jam-adapter` linked from `ts/packages/jam-adapter` (build it first: `npm run build` there).
+
+Run against a local testnet (service id from `.local/service.json`):
+
+```sh
+cd gateway && npx pnpm@9.15.0 install --filter "@plugport/server..."
+cd packages/server
+HOST=127.0.0.1 HTTP_PORT=18080 WIRE_PORT=27117 \
+JAM_RPC_URL=ws://localhost:19800 JAM_SERVICE_ID=<id> JAM_SIGNING_SEED=<64 hex> \
+JAM_SHARD=gateway-$(date +%s) JAM_PROOF_API=true npx tsx src/index.ts
+# in ts/packages/jam-adapter:
+npx tsx scripts/gateway-e2e.ts
+```
+
+| Env var | Meaning |
+|---|---|
+| `JAM_RPC_URL` | Node RPC; turns the JAM backend on |
+| `JAM_SERVICE_ID` | plugport-kv service id |
+| `JAM_SIGNING_SEED` | Batch-signing ed25519 seed; required when `NODE_ENV=production`, otherwise a throwaway key with a warning |
+| `JAM_SHARD` | Shard name. It must be new until replica sync exists: the adapter can't yet rebuild its replica from chain + DA after a restart |
+| `JAM_AUTHORIZER`, `JAM_ACK` | Authorizer code hash (default: the null authorizer); `local` or `anchored` |
+| `JAM_PROOF_API=true` | Enables `/keys` and `/proof`. They read raw storage keys with no collection ACLs, so they're refused when `NODE_ENV=production` |
+
+**Result, 2026-12-12, service 4.** The real MongoDB Node driver (`mongodb@6`) ran createIndex, insertOne, insertMany(50), updateOne, deleteOne, find and findOne. The gateway's write path became two batches: a 64 KB inline package and a 75 KB one through an extrinsic. Both committed about 21 s after the last write. The gateway's root matched the shard root read from JAM state. An updated document, an untouched one and a deleted one (non-membership) all verified by proof against that root. `mongosh` isn't installed here; the driver speaks the same wire protocol.
+
+Batch payloads from the gateway are mostly proofs (about 0.5 KB per op), so a 52-document write is 64 KB of payload but only 3 exported segments.
+
+### Gateway bugs found (both also in production)
+
+1. **insertMany of more than 21 documents fails** with "Document nesting exceeds maximum depth of 20". `wire-server.ts:776` has `documents.map(normalizeDocument)`, and `map` passes each document's index as `depth`. Fixed in the copy (`map((doc) => normalizeDocument(doc))`) with a regression test. Production has the same line.
+2. **`countDocuments()` returns 0.** Drivers send it as an aggregate with `$group`. The aggregate handler doesn't implement `$group` and silently returns the matched documents, so the driver reads a missing count. `$count` and the `count` command work. Not changed in the copy.
+
+The gateway's full unit suite passes (537 tests). A different file fails on each full run with a 10 s `beforeAll` timeout under parallel load on WSL, and passes when run alone.

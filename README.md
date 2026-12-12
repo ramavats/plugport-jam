@@ -37,4 +37,4 @@ cd ts/packages/jam-adapter && npm install && npm test
 
 ## Status
 
-Phases 0 and 1 are mostly done: `plugport-kv` runs on a local PolkaJAM v0.2.0 testnet, and batches written through `JamAdapter` are committed on-chain, with proofs verifying against chain state. Left in phase 1: accumulate gas, and an insert through the real gateway. See [docs/07-local-testnet.md](docs/07-local-testnet.md).
+Phase 1's exit criterion is met. A copy of the PlugPort gateway (`gateway/`, its own git repo, ignored here) runs on the `plugport-kv` JAM service on a local PolkaJAM v0.2.0 testnet. Writes from the MongoDB driver commit on-chain within about 20 s, and documents verify by proof against chain state. Batches up to 4 MiB travel in extrinsics. Left in phase 1: tuning accumulate gas. Next is phase 2: replica sync and a write-ahead log, so the gateway can restart onto an existing shard. See [docs/07-local-testnet.md](docs/07-local-testnet.md).

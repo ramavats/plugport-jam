@@ -164,13 +164,25 @@ Verification: the full server suite passed (50 files, 549 tests) eslint is clean
 |---|---|---|
 | HTTP integration, compatibility and aggregate (`gateway/tests/integration`, live gateway, service 6) | 62/62 | 62/62 |
 | Server unit suites, every `InMemoryKVStore` swapped for the JAM adapter over `SimulatedJam` (`vitest -c vitest.jam.config.ts`) | 554/554 | 554/554 |
-| k6 load test (`tests/load/crud-mix.js`) | not run | not run (k6 not installed yet) |
+| k6 load test (`tests/load/crud-mix.js`, up to 2000 users) | thresholds fail | thresholds fail (see below) |
 
 The swap (`gateway/packages/server/test-support/jam-kv-setup.ts`) sends every write of every unit test, including the PostgreSQL, MySQL and Redis protocol tests, through batching, signing, Merkle proofs and the service's refine and accumulate checks.
 
 It found one real gap: **bulk writes of more than ~1000 keys failed** with "exceeds the 1024-op batch limit". DocumentStore writes up to 5000 documents (plus their index entries) in one `batchWrite`. The adapter now spreads a write that doesn't fit one batch over consecutive batches. A write that fits stays in one batch and atomic on-chain; a larger one is atomic on the replica and its batches land in order, so an observer can see an intermediate root between them. The WAL logs such a write per batch, so crash replay stays exact (tested).
 
 Live: `insertMany` of 3000 documents plus 3000 single inserts through the MongoDB driver became 15 batches of up to ~670 KB (24 exports each). All 6000 committed (seq 7 to 21) about 5 minutes after the last write, one batch in flight at a time (pipelining is phase 3). Root matches the chain; sampled documents verify.
+
+**k6 load test** (k6 v1.4.2 in `.tools/k6`). As written it can't pass against today's gateway from one machine: the HTTP API limits each IP to 100 requests and 20 writes per 10 s, so 99.8% of requests got 429 on either backend. The gateway copy now has `RATE_LIMIT_DISABLED=true` (refused when `NODE_ENV=production`) for load tests. With it:
+
+| | In-memory | JAM (WAL on `/mnt/c`) |
+|---|---|---|
+| Requests/s | 765 | 287 |
+| Iterations/s (one insert each) | 136 | 47 |
+| Insert p50 / p95 | 0.4 s / 27 s (9% failed) | 6.4 s / 22 s (0 failed) |
+| Find p95 | 1.2 s | 10 ms |
+| "verify auth handled" check | fails | fails (test expectation, unrelated to storage) |
+
+Every virtual user writes to the same collection, and DocumentStore serializes writes per collection, so both backends queue at 2000 users. On JAM each write also waits for its WAL sync (2.5 to 5 ms measured) and an insert does more than one synced write (document batch, then collection metadata), which caps one collection at about 50 inserts/s. Options, not done: a WAL mode that syncs on a timer instead of per write (faster, loses the last few ms of acked writes on a crash), or fewer KV writes per insert in DocumentStore.
 
 **Gateway bug found:** queries return at most 1000 documents when no limit is given (`DEFAULT_QUERY_LIMIT`), and `getMore` always returns an empty batch, so drivers never see the rest. `countDocuments()` (an aggregate that starts from that query) and the `count` command (`firstBatch.length`) therefore never report more than 1000. The data itself is all stored: the collection's stats endpoint reports 6000. Same in the in-memory backend, so it isn't JAM-specific. Fixing it needs real cursors (or counting without fetching) in `wire-server.ts`.
 

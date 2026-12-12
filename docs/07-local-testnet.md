@@ -35,7 +35,33 @@ cd ts/packages/jam-adapter && npx tsx scripts/e2e-local.ts
 scripts/local-testnet.sh stop
 ```
 
-On Linux without IPv6, community notes say the node needs `--listen-ip 0.0.0.0 --external-ip 127.0.0.1`, which `polkajam-testnet` doesn't pass through. If the testnet won't start, check `.local/testnet.log` for that first.
+The testnet runs six validators and one RPC node (`ws://localhost:19800`), keeping chain data in `/tmp/testnet-*`: about 22 MB after 15 minutes of testing. The PolkaJAM binaries take 51 MB unpacked.
+
+**WSL and other hosts without unprivileged `userfaultfd`:** PolkaVM's fast recompiler can't start, and the nodes exit with `failed to create an userfaultfd: permission denied`. `local-testnet.sh` detects this and sets `POLKAVM_BACKEND=interpreter`. That's slower, but gas accounting is identical. To use the recompiler instead, run `sudo sysctl -w vm.unprivileged_userfaultfd=1` once.
+
+## Diagnostics
+
+| Script (in `ts/packages/jam-adapter/scripts/`) | What it does |
+|---|---|
+| `diag-package.ts` | Submits one batch and follows its package through `workPackageStatus`, then dumps the work report |
+| `report.ts <report_hash>` | Decodes our refine result from a work report: `Ok` plus accepted/rejected, or `Panic`, `OutOfGas` and so on |
+| `measure-gas.ts` | Refine gas for batches of different shapes |
+
+## First run results (12 Dec 2026, PolkaJAM v0.2.0, interpreter backend)
+
+- **End to end works.** Two batches, 20 puts and then a 12 KB put plus a delete, were committed and finalized in 17–22 s each. Proofs from the adapter verify against the root read from chain state.
+- **First bug found on the real network:** refine panicked on the first signature check. ed25519 arithmetic overflows the default PVM stack. Fixed with `polkavm_derive::min_stack_size!(512 KiB)` in the service. Host tests can't catch this, so `diag-package.ts` and `report.ts` exist for exactly this kind of failure.
+- **Refine gas** (budget 1,000,000,000 per item):
+
+  | Batch | Payload | Gas |
+  |---|---|---|
+  | 1 small put | 324 B | 3.1M, mostly the fixed signature check |
+  | 10 small puts | 2.7 KB | 4.5M |
+  | 100 small puts | 38 KB | 25.6M |
+  | 300 small puts | 129 KB | 82.2M |
+  | 1 × 100 KB value | 100 KB | 22.9M |
+
+  About 268k gas per small put (per-op cost grows slowly with tree depth) and about 200 gas per value byte. **A full 180 KiB batch uses under 10% of the refine budget, so package size is the binding limit, not gas.** Moving batch data into extrinsics is the next throughput step.
 
 ## How a batch reaches the chain
 
@@ -48,9 +74,8 @@ On Linux without IPv6, community notes say the node needs `--listen-ip 0.0.0.0 -
 
 Why not `jamt item`: it always declares zero exports, and our refine exports the batch to DA. JAM treats a mismatch as an error, so the item would never accumulate.
 
-## Unconfirmed until the node runs
+## Confirmed on v0.2.0
 
-- **The authorizer.** Community tooling for v0.1.29 uses code hash `f8d86b97…2e86`, hosted by service 0. The scripts default to it and accept `JAM_AUTHORIZER` to override. Confirm it for v0.2.0.
-- **JIP-2 method names and shapes on v0.2.0.** Taken from the spec and v0.1.29 tooling.
-- **`jamt create-service` arguments and output** on v0.2.0.
-- **Refine gas per op.** This decides the real batch limits.
+- **Authorizer:** the null authorizer, code hash `f8d86b97…2e86`, auth code host 0. Captured from a `jamt item` package through a logging proxy.
+- **JIP-2 methods** used here all work as specified: `parameters`, `bestBlock`, `finalizedBlock`, `parent`, `stateRoot`, `beefyRoot`, `serviceData`, `serviceValue`, `submitWorkPackage`, `workPackageStatus`, `workReport`.
+- **`jamt create-service --raw`** prints the new service id in hex. v0.2.0's `jamt item` also gained `--exports`, but it can't sign or build our batches, so the adapter uses its own packages.

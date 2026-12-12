@@ -14,3 +14,7 @@ polkavm-derive = { version = "0.38.0", default-features = false }
 [package.metadata.jam]
 type = "service"
 name = "plugport-kv"
+
+[lints.rust]
+# `target_env = "polkavm"` is set by the PVM target spec cargo-jam-build uses.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_env, values("polkavm"))'] }

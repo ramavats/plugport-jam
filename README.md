@@ -37,4 +37,4 @@ cd ts/packages/jam-adapter && npm install && npm test
 
 ## Status
 
-Phase 0 is done. Phase 1 is in progress: the PVM blob builds, the work-package encoder matches `jam-types`, and the real RPC submitter is tested against a mock node. What's left is running it on PolkaJAM v0.2.0 and measuring gas. See the docs.
+Phases 0 and 1 are mostly done: `plugport-kv` runs on a local PolkaJAM v0.2.0 testnet, and batches written through `JamAdapter` are committed on-chain, with proofs verifying against chain state. Left in phase 1: accumulate gas, and an insert through the real gateway. See [docs/07-local-testnet.md](docs/07-local-testnet.md).

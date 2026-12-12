@@ -24,9 +24,17 @@ fi
 
 [[ -x "$PJ/polkajam-testnet" ]] || { echo "PolkaJAM not found at $PJ (see docs/07-local-testnet.md)"; exit 1; }
 
+# PolkaVM's fast recompiler needs unprivileged userfaultfd, which WSL and
+# many distros turn off. Fall back to the interpreter: slower, but gas
+# accounting is identical. Set POLKAVM_BACKEND=compiler to force the fast path.
+if [[ -z "${POLKAVM_BACKEND:-}" && "$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null || echo 0)" != "1" ]]; then
+    export POLKAVM_BACKEND=interpreter
+    echo "vm.unprivileged_userfaultfd is off: using the PVM interpreter"
+fi
+
 if ! "$PJ/jamt" list >/dev/null 2>&1; then
     echo "starting polkajam-testnet (log: $STATE/testnet.log)"
-    "$PJ/polkajam-testnet" >"$STATE/testnet.log" 2>&1 &
+    setsid nohup "$PJ/polkajam-testnet" >"$STATE/testnet.log" 2>&1 < /dev/null &
     echo $! >"$STATE/testnet.pid"
     for _ in $(seq 1 60); do "$PJ/jamt" list >/dev/null 2>&1 && break; sleep 2; done
     "$PJ/jamt" list >/dev/null 2>&1 || { echo "testnet did not come up; see $STATE/testnet.log"; exit 1; }
@@ -37,8 +45,6 @@ echo "building plugport-kv blob"
 BLOB="$STATE/plugport-service.jam"
 
 echo "deploying $BLOB"
-"$PJ/jamt" create-service "$BLOB" "${ENDOWMENT:-10000000000}" --min-memo-gas "${MIN_MEMO_GAS:-1000000}"
-# jamt prints ids in hex in the first column; the newest service is last.
-ID=$((16#$("$PJ/jamt" list | tail -1 | cut -f1)))
+ID=$((16#$("$PJ/jamt" create-service --raw "$BLOB" "${ENDOWMENT:-10000000000}")))  # printed as hex
 echo "{ \"serviceId\": $ID, \"rpc\": \"ws://localhost:19800\" }" >"$STATE/service.json"
 echo "plugport-kv deployed as service $ID"

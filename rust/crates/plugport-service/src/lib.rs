@@ -15,6 +15,11 @@ use plugport_core::accumulate::{apply, Outcome, Storage, StorageFull};
 use plugport_core::refine::{encode_output, refine, Reject};
 use plugport_core::segments::{for_each_segment, SEGMENT_LEN};
 
+// ed25519 point arithmetic uses large stack frames; the PVM default stack
+// is too small for it and refine panics on the first signature check.
+#[cfg(target_env = "polkavm")]
+polkavm_derive::min_stack_size!(512 * 1024);
+
 // The core crate duplicates the segment size so it can stay JAM-free.
 const _: () = assert!(SEGMENT_LEN == jam_types::SEGMENT_LEN);
 

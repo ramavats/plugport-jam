@@ -87,3 +87,19 @@ export function encodeWorkPackage(p: WorkPackage): Bytes {
     }
     return w.finish();
 }
+
+/** Decode a GP natural at `at`; returns the value and the bytes consumed. */
+export function decodeNatural(b: Uint8Array, at: number): { value: bigint; size: number } {
+    const first = b[at]!;
+    let l = 0;
+    while (l < 8 && first & (0x80 >> l)) l++;
+    if (l === 8) {
+        let v = 0n;
+        for (let i = 8; i >= 1; i--) v = (v << 8n) | BigInt(b[at + i]!);
+        return { value: v, size: 9 };
+    }
+    let low = 0n;
+    for (let i = l; i >= 1; i--) low = (low << 8n) | BigInt(b[at + i]!);
+    const high = BigInt(first & (0xff >> (l + 1)));
+    return { value: (high << BigInt(8 * l)) | low, size: 1 + l };
+}

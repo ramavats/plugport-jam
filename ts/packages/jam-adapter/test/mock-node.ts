@@ -2,7 +2,8 @@
 // packages, enforces the declared export count, and runs the service's
 // checks through SimulatedJam.
 import { WebSocketServer } from 'ws';
-import { type Bytes, Reader, Writer, eq } from '../src/bytes.js';
+import { type Bytes, Reader, Writer, eq, hash } from '../src/bytes.js';
+import { ENVELOPE_MAGIC } from '../src/package.js';
 import { type SignedBatch, decodeBatch, segmentCount } from '../src/batch.js';
 import { SimulatedJam } from '../src/submitter.js';
 
@@ -27,6 +28,7 @@ export interface DecodedItem {
     codeHash: Bytes;
     exportCount: number;
     payload: Bytes;
+    extrinsicSpecs: Array<{ hash: Bytes; len: number }>;
 }
 
 export function decodeWorkPackage(pkg: Bytes): { authorizer: Bytes; items: DecodedItem[] } {
@@ -45,8 +47,9 @@ export function decodeWorkPackage(pkg: Bytes): { authorizer: Bytes; items: Decod
         r.take(16);
         const exportCount = r.u8() | (r.u8() << 8);
         const payload = r.take(readNatural(r));
-        if (readNatural(r) !== 0 || readNatural(r) !== 0) throw new Error('imports/extrinsics not expected');
-        items.push({ service, codeHash, exportCount, payload });
+        if (readNatural(r) !== 0) throw new Error('imports not expected');
+        const extrinsicSpecs = Array.from({ length: readNatural(r) }, () => ({ hash: r.array32(), len: r.u32() }));
+        items.push({ service, codeHash, exportCount, payload, extrinsicSpecs });
     }
     if (r.remaining !== 0) throw new Error('trailing bytes in package');
     return { authorizer, items };
@@ -62,6 +65,8 @@ export class MockNode {
     readonly log: string[] = [];
     /** Drop the next N packages silently, as a congested testnet might. */
     dropNext = 0;
+    /** Largest total extrinsic bytes seen in one package. */
+    maxExtrinsicBytes = 0;
 
     constructor(readonly serviceId: number) {
         this.sim = new SimulatedJam(serviceId);
@@ -95,7 +100,7 @@ export class MockNode {
     private async handle(method: string, params: unknown[]): Promise<unknown> {
         switch (method) {
             case 'parameters':
-                return { V1: { max_refine_gas: 5_000_000_000, max_accumulate_gas: 10_000_000, max_work_items: 16 } };
+                return { V1: { max_refine_gas: 1_000_000_000, max_accumulate_gas: 10_000_000, max_work_items: 16, max_extrinsics: 128, max_exports: 3072, max_input: 13_791_360 } };
             case 'bestBlock':
             case 'finalizedBlock':
                 return this.block(this.slot);
@@ -115,6 +120,14 @@ export class MockNode {
             }
             case 'submitWorkPackage': {
                 const pkg = decodeWorkPackage(unb64(params[1] as string));
+                // Like a guarantor: every declared extrinsic must be supplied and match.
+                const supplied = (params[2] as string[]).map(unb64);
+                const specs = pkg.items.flatMap((it) => it.extrinsicSpecs);
+                if (specs.length !== supplied.length) throw new Error('extrinsic count mismatch');
+                specs.forEach((sp, i) => {
+                    if (sp.len !== supplied[i]!.length || !eq(sp.hash, hash(supplied[i]!))) throw new Error(`extrinsic ${i} does not match its spec`);
+                });
+                this.maxExtrinsicBytes = Math.max(this.maxExtrinsicBytes, supplied.reduce((n, x) => n + x.length, 0));
                 if (!eq(pkg.authorizer, AUTHORIZER)) throw new Error('unauthorized package');
                 if (this.dropNext > 0) {
                     this.dropNext--;
@@ -122,7 +135,7 @@ export class MockNode {
                     return null;
                 }
                 // Process "a few slots later", like guarantee + accumulate.
-                setTimeout(() => void this.process(pkg.items), 30);
+                setTimeout(() => void this.process(pkg.items, supplied), 30);
                 return null;
             }
             default:
@@ -130,16 +143,29 @@ export class MockNode {
         }
     }
 
-    private async process(items: DecodedItem[]): Promise<void> {
+    private async process(items: DecodedItem[], extrinsics: Bytes[]): Promise<void> {
         this.slot += 2;
+        let next = 0;
         for (const it of items) {
+            const mine = extrinsics.slice(next, next + it.extrinsicSpecs.length);
+            next += it.extrinsicSpecs.length;
+            // What plugport-core's envelope::assemble does in refine.
+            let batchBytes = it.payload;
+            if (it.payload.length >= 4 && eq(it.payload.subarray(0, 4), ENVELOPE_MAGIC)) {
+                const total = new DataView(it.payload.buffer, it.payload.byteOffset + 8, 4).getUint32(0, true);
+                batchBytes = new Uint8Array(Buffer.concat(mine));
+                if (batchBytes.length !== total) {
+                    this.log.push('envelope length mismatch');
+                    continue;
+                }
+            }
             if (it.service !== this.serviceId || !eq(it.codeHash, CODE_HASH)) {
                 this.log.push('wrong service or code');
                 continue;
             }
             let expected: number;
             try {
-                expected = segmentCount(decodeBatch(it.payload).record.length);
+                expected = segmentCount(decodeBatch(batchBytes).record.length);
             } catch {
                 expected = 0; // refine rejects; nothing exported
             }
@@ -147,7 +173,7 @@ export class MockNode {
                 this.log.push(`bad exports: declared ${it.exportCount}, refine exported ${expected}`);
                 continue;
             }
-            const res = await this.sim.submit({ payload: it.payload } as SignedBatch);
+            const res = await this.sim.submit({ payload: batchBytes } as SignedBatch);
             this.log.push(res.status);
         }
     }

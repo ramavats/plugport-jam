@@ -76,7 +76,10 @@ Then hash up through the siblings as in verification.
 
 Deleting a key that is absent is rejected, so a batch can't claim a no-op delete. (The adapter drops deletes of missing keys before building.)
 
-## Write batch (work item payload)
+## Write batch (work item payload, or extrinsics)
+
+A batch up to 64 KiB goes inline as the work item payload. A larger one is split into extrinsics of at most 1 MiB each, and the payload becomes a 12-byte envelope: `"PPX1" ‖ u32 extrinsic_count ‖ u32 total_len`. Refine joins the item's extrinsics in order and checks the total length. JAM has already checked each extrinsic against the hash and length the package declares. After joining, the bytes are exactly the inline format below.
+
 
 ```
 offset  field          type
@@ -126,7 +129,7 @@ op_count  u32
 segment_count u32
 ```
 
-A rejected batch exports nothing, so its export count won't match what the work item declared, and JAM records the item as an error instead of passing the output to accumulate. Either way the batch is not committed.
+When refine rejects a batch, it pads its exports with empty segments up to the count the work item declared. That way JAM records the rejection output in the work report (readable with `scripts/report.ts`) rather than a bare `BadExports` error. Accumulate ignores rejected outputs, so the batch is not committed.
 
 Rejection codes: `1` malformed, `2` wrong service id, `3` bad signature, `4` invalid proof, `5` root mismatch, `6` limit exceeded, `7` export failed.
 

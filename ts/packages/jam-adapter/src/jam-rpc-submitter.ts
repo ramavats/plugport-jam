@@ -8,7 +8,7 @@
 
 import { type Bytes, Writer, eq, toHex } from './bytes.js';
 import type { SignedBatch } from './batch.js';
-import { encodeWorkPackage } from './package.js';
+import { chunk, encodeEnvelope, encodeWorkPackage } from './package.js';
 import { JamRpc } from './rpc.js';
 import type { Submitter, SubmitResult } from './submitter.js';
 
@@ -26,8 +26,12 @@ export interface JamRpcSubmitterOptions {
     /** How long to wait for a batch to show up in state. */
     commitTimeoutMs?: number;
     pollMs?: number;
-    /** Encoded package limit. Community tooling for PolkaJAM uses 200 KiB. */
+    /** Encoded package limit, not counting extrinsics. Community tooling for PolkaJAM uses 200 KiB. */
     maxPackageBytes?: number;
+    /** Payloads up to this size go inline; larger ones travel in extrinsics. */
+    inlineMaxBytes?: number;
+    /** Size of each extrinsic chunk when a batch travels in extrinsics. */
+    extrinsicChunkBytes?: number;
     /** Accumulate gas per item. Defaults to the protocol maximum. */
     accumulateGas?: bigint;
     log?: (msg: string) => void;
@@ -56,6 +60,9 @@ export function decodeShardState(b: Bytes): ShardOnChain {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** The batch can never fit: resubmitting won't help. */
+class LimitError extends Error {}
+
 export class JamRpcSubmitter implements Submitter {
     private readonly rpc: JamRpc;
     private readonly o: Required<Omit<JamRpcSubmitterOptions, 'accumulateGas' | 'log'>> & Pick<JamRpcSubmitterOptions, 'accumulateGas' | 'log'>;
@@ -71,6 +78,8 @@ export class JamRpcSubmitter implements Submitter {
             commitTimeoutMs: 90_000,
             pollMs: 2_000,
             maxPackageBytes: 200 * 1024,
+            inlineMaxBytes: 64 * 1024,
+            extrinsicChunkBytes: 1024 * 1024,
             ...opts,
         };
     }
@@ -94,15 +103,27 @@ export class JamRpcSubmitter implements Submitter {
         return s ? { seq: s.seq, root: s.root } : null;
     }
 
-    /** Build the encoded work package for a batch, anchored at the latest finalized block. */
-    async buildPackage(batch: SignedBatch): Promise<Bytes> {
+    /**
+     * Build the encoded work package for a batch, anchored at the latest
+     * finalized block. Small batches go inline in the payload; larger ones
+     * are split across extrinsics behind an envelope payload.
+     */
+    async buildPackage(batch: SignedBatch): Promise<{ pkg: Bytes; extrinsics: Bytes[] }> {
         const params = await this.rpc.parameters();
         const fin = await this.rpc.finalizedBlock();
         const lookup = await this.rpc.parent(fin.header_hash);
         const info = await this.rpc.serviceData(fin.header_hash, this.o.serviceId);
         if (!info) throw new Error(`service ${this.o.serviceId} not found on chain`);
         const codeHash = info.slice(1, 33); // after the version byte
-        return encodeWorkPackage({
+        const inline = batch.payload.length <= this.o.inlineMaxBytes;
+        const extrinsics = inline ? [] : chunk(batch.payload, this.o.extrinsicChunkBytes);
+        const payload = inline ? batch.payload : encodeEnvelope(extrinsics.length, batch.payload.length);
+        const limit = (name: string, value: number, max: unknown) => {
+            if (typeof max === 'number' && value > max) throw new LimitError(`${name} ${value} exceeds the node's ${max}`);
+        };
+        limit('extrinsic count', extrinsics.length, params.max_extrinsics);
+        limit('export count', batch.segmentCount, params.max_exports);
+        const pkg = encodeWorkPackage({
             authCodeHost: this.o.authCodeHost,
             authorizerCodeHash: this.o.authorizerCodeHash,
             authorizerConfig: this.o.authorizerConfig,
@@ -124,10 +145,14 @@ export class JamRpcSubmitter implements Submitter {
                     refineGasLimit: BigInt(params.max_refine_gas),
                     accumulateGasLimit: this.o.accumulateGas ?? BigInt(params.max_accumulate_gas),
                     exportCount: batch.segmentCount,
-                    payload: batch.payload,
+                    payload,
+                    extrinsics,
                 },
             ],
         });
+        limit('package size', pkg.length, this.o.maxPackageBytes);
+        limit('input size', pkg.length + batch.payload.length * (inline ? 0 : 1), params.max_input);
+        return { pkg, extrinsics };
     }
 
     async submit(batch: SignedBatch): Promise<SubmitResult> {
@@ -137,18 +162,18 @@ export class JamRpcSubmitter implements Submitter {
         const verdict = this.judge(before, batch);
         if (verdict) return verdict;
 
-        let pkg: Bytes;
+        let built: { pkg: Bytes; extrinsics: Bytes[] };
         try {
-            pkg = await this.buildPackage(batch);
+            built = await this.buildPackage(batch);
         } catch (e) {
+            if (e instanceof LimitError) return { status: 'rejected', reason: e.message };
             return { status: 'retry', reason: `building package: ${(e as Error).message}` };
         }
-        if (pkg.length > this.o.maxPackageBytes) {
-            return { status: 'rejected', reason: `package is ${pkg.length} bytes, limit ${this.o.maxPackageBytes}` };
-        }
+        const { pkg, extrinsics } = built;
         try {
-            await this.rpc.submitWorkPackage(this.o.core, pkg);
-            this.log(`batch seq ${seq}: submitted ${pkg.length}-byte package, ${batch.segmentCount} exports`);
+            await this.rpc.submitWorkPackage(this.o.core, pkg, extrinsics);
+            const via = extrinsics.length ? `${extrinsics.length} extrinsic(s), ${batch.payload.length} bytes` : 'inline';
+            this.log(`batch seq ${seq}: submitted ${pkg.length}-byte package (${via}), ${batch.segmentCount} exports`);
         } catch (e) {
             return { status: 'retry', reason: `submit: ${(e as Error).message}` };
         }

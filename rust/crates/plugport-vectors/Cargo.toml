@@ -11,3 +11,4 @@ jam-types = { version = "0.2.0" }
 
 [dev-dependencies]
 hex = "0.4"
+blake2 = "0.10"

@@ -11,6 +11,7 @@ extern crate alloc;
 pub mod accumulate;
 pub mod batch;
 pub mod codec;
+pub mod envelope;
 pub mod hash;
 pub mod refine;
 pub mod segments;

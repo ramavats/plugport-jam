@@ -37,11 +37,16 @@ await kv.batchWrite([{ key: 'doc:e2e:big', value: Buffer.alloc(12_000, 0x42) }],
 await kv.flush();
 console.log(`batch 2 (put 12 KB + delete) committed in ${Date.now() - t1} ms`);
 
+const t2 = Date.now();
+await kv.batchWrite([0, 1, 2, 3, 4].map((i) => ({ key: `doc:e2e:file${i}`, value: Buffer.alloc(400_000, 0x30 + i) })), []);
+await kv.flush();
+console.log(`batch 3 (5 x 400 KB in one atomic write, via extrinsics) committed in ${Date.now() - t2} ms`);
+
 const onChain = await submitter.readShard(kv.shard);
-if (!onChain || onChain.seq !== 2n || toHex(onChain.root) !== toHex(kv.anchored.root)) {
+if (!onChain || onChain.seq !== 3n || toHex(onChain.root) !== toHex(kv.anchored.root)) {
     throw new Error(`on-chain state does not match: ${JSON.stringify(onChain && { seq: String(onChain.seq), root: toHex(onChain.root) })}`);
 }
-for (const key of ['doc:e2e:5', 'doc:e2e:big', 'doc:e2e:0']) {
+for (const key of ['doc:e2e:5', 'doc:e2e:big', 'doc:e2e:0', 'doc:e2e:file4']) {
     const r = await kv.getWithProof(key);
     if (!verifyRead(onChain.root, key, r.value, r.proof)) throw new Error(`proof failed for ${key}`);
 }

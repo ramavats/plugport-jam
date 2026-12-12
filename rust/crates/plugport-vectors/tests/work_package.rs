@@ -14,6 +14,18 @@ fn h(b: u8) -> [u8; 32] {
     [b; 32]
 }
 
+fn blake2b256(data: &[u8]) -> [u8; 32] {
+    use blake2::{digest::consts::U32, Blake2b, Digest};
+    Blake2b::<U32>::digest(data).into()
+}
+
+fn with_extrinsics(mut it: WorkItem, extrinsics: &[Vec<u8>]) -> WorkItem {
+    let specs: Vec<ExtrinsicSpec> =
+        extrinsics.iter().map(|x| ExtrinsicSpec { hash: blake2b256(x).into(), len: x.len() as u32 }).collect();
+    it.extrinsics = BoundedVec::try_from(specs).unwrap();
+    it
+}
+
 fn item(service: u32, payload: Vec<u8>, exports: u16, refine_gas: u64, acc_gas: u64) -> WorkItem {
     WorkItem {
         service,
@@ -56,6 +68,16 @@ fn cases() -> Vec<(&'static str, WorkPackage)> {
         (
             "two items and a prerequisite",
             package(vec![item(42, vec![1; 200], 2, 7, 8), item(7, vec![], 0, 9, 10)], vec![h(0x99)]),
+        ),
+        (
+            "envelope payload with three extrinsics",
+            package(
+                vec![with_extrinsics(
+                    item(42, b"PPX1\x03\x00\x00\x00\x00\x01\x00\x00".to_vec(), 70, 1_000_000_000, 10_000_000),
+                    &[vec![0x11; 100_000], vec![0x22; 100_000], vec![0x33; 62_144]],
+                )],
+                vec![],
+            ),
         ),
     ]
 }

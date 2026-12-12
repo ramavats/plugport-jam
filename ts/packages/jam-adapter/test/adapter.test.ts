@@ -94,6 +94,9 @@ describe('JamAdapter', () => {
         await kv.flush();
         expect((await jam.shardState(kv.shard))?.seq).toBe(2n);
         await expect(kv.batchWrite(Array.from({ length: 11 }, (_, i) => ({ key: `c${i}`, value: b('z') })), [])).rejects.toThrow(/batch limit/);
+        // Default op limit is 1024 per batch.
+        const dflt = await JamAdapter.open({ serviceId: SERVICE, shardName: 'd', signingSeed: seed(7), submitter: jam, batchWindowMs: 5 });
+        await expect(dflt.batchWrite(Array.from({ length: 1025 }, (_, i) => ({ key: `e${i}`, value: b('z') })), [])).rejects.toThrow(/1024-op/);
         expect(await kv.has('c0')).toBe(false);
     });
 
@@ -120,5 +123,17 @@ describe('JamAdapter payload budget', () => {
         // ~6.7 KB budget per write, 20 KB per batch: two writes per batch.
         expect((await jam.shardState(kv.shard))?.seq).toBe(3n);
         await expect(kv.put('huge', Buffer.alloc(30_000))).rejects.toThrow(/one batch holds/);
+    });
+});
+
+describe('JamAdapter gas budget', () => {
+    it('closes batches on estimated refine gas', async () => {
+        const jam = new SimulatedJam(SERVICE);
+        const kv = await JamAdapter.open({ serviceId: SERVICE, shardName: 'g', signingSeed: seed(7), submitter: jam, batchWindowMs: 5, maxRefineGas: 60_000_000 });
+        // 5M fixed per batch + ~22.7M per 100 KB put (0.65M + 220 gas/byte): two fit in 60M.
+        for (let i = 0; i < 4; i++) await kv.put(`doc:${i}`, Buffer.alloc(100_000, 1));
+        await kv.flush();
+        expect((await jam.shardState(kv.shard))?.seq).toBe(2n);
+        await expect(kv.put('huge', Buffer.alloc(300_000))).rejects.toThrow(/refine gas/);
     });
 });

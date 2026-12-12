@@ -432,6 +432,7 @@ dependencies = [
 name = "plugport-vectors"
 version = "0.1.0"
 dependencies = [
+ "blake2",
  "hex",
  "jam-types",
 ]

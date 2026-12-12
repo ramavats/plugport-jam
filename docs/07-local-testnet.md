@@ -61,7 +61,23 @@ The testnet runs six validators and one RPC node (`ws://localhost:19800`), keepi
   | 300 small puts | 129 KB | 82.2M |
   | 1 × 100 KB value | 100 KB | 22.9M |
 
-  About 268k gas per small put (per-op cost grows slowly with tree depth) and about 200 gas per value byte. **A full 180 KiB batch uses under 10% of the refine budget, so package size is the binding limit, not gas.** Moving batch data into extrinsics is the next throughput step.
+  About 268k gas per small put (per-op cost grows slowly with tree depth) and about 200 gas per value byte. **A full 180 KiB batch uses under 10% of the refine budget, so package size was the binding limit, not gas.** That led to moving batch data into extrinsics.
+
+## Extrinsics (second run, same day)
+
+Batches over 64 KiB now travel in work-item extrinsics of at most 1 MiB each, behind a 12-byte envelope payload (`docs/03-data-formats.md`).
+
+- **End to end:** a single atomic 2 MB write (5 × 400 KB documents) went as a 349-byte package plus 2 extrinsics, exported 488 DA segments, and committed in 26 s. Proofs verify against chain state.
+- **More gas numbers:**
+
+  | Batch | Payload | Gas |
+  |---|---|---|
+  | 1000 small puts | 484 KB | 306M |
+  | 1 × 1 MB value | 1 MB | 201M |
+  | 1 × 2 MB value | 2 MB | Rejected in refine: over the 1 MiB value limit (code 6) |
+
+- **Rejections are now visible.** On rejection, refine pads its exports to the declared count, so the work report carries our rejection code instead of a bare `BadExports`.
+- **Adapter defaults that follow from these numbers:** at most 1024 ops, 4 MiB payload, and about 800M *estimated* refine gas per batch, whichever comes first. The estimate assumes 650k gas per op (2.5× the measured cost, to cover deeper trees), 220 per byte and 5M fixed.
 
 ## How a batch reaches the chain
 

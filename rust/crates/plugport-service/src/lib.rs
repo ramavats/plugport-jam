@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use jam_pvm_common::{accumulate as acc, declare_service, refine as rf, Service};
 use jam_types::{AccumulateItem, CoreIndex, Hash, ServiceId, Slot, WorkOutput, WorkPackageHash, WorkPayload};
 use plugport_core::accumulate::{apply, Outcome, Storage, StorageFull};
+use plugport_core::envelope;
 use plugport_core::refine::{encode_output, refine, Reject};
 use plugport_core::segments::{for_each_segment, SEGMENT_LEN};
 
@@ -42,18 +43,34 @@ impl Storage for HostStorage {
 impl Service for PlugPortKv {
     fn refine(
         _core_index: CoreIndex,
-        _item_index: usize,
+        item_index: usize,
         service_id: ServiceId,
         payload: WorkPayload,
         _package_hash: WorkPackageHash,
     ) -> WorkOutput {
-        let result = refine(service_id, &payload).and_then(|(accepted, record)| {
+        let mut exported: usize = 0;
+        // Large batches arrive in the item's extrinsics behind a small envelope.
+        let result = envelope::assemble(&payload, rf::extrinsic).and_then(|bytes| {
+            let (accepted, record) = refine(service_id, &bytes)?;
             // The builder declared `accepted.segment_count` exports for this
             // work item; JAM treats a different count as an error.
-            for_each_segment(record, |seg| rf::export_slice(seg).map(|_| ()))
-                .map_err(|_| Reject::ExportFailed)?;
+            for_each_segment(record, |seg| {
+                rf::export_slice(seg).map(|_| exported += 1)
+            })
+            .map_err(|_| Reject::ExportFailed)?;
             Ok(accepted)
         });
+        if result.is_err() {
+            // Pad to the declared export count with empty segments. Otherwise
+            // JAM reports `BadExports` and our rejection code never reaches
+            // the work report, where operators and the adapter can read it.
+            if let Some(item) = rf::work_item_summary(item_index) {
+                let empty = [0u8; SEGMENT_LEN];
+                while exported < item.export_count as usize && rf::export_slice(&empty).is_ok() {
+                    exported += 1;
+                }
+            }
+        }
         WorkOutput::from(encode_output(&result))
     }
 

@@ -1,7 +1,7 @@
 // JAM work-package encoding (Gray Paper codec, as jam-types 0.2.0 encodes
 // it). Checked byte-for-byte against jam-types by test/package.test.ts.
 
-import { type Bytes, Writer } from './bytes.js';
+import { type Bytes, Writer, hash } from './bytes.js';
 
 /** GP variable-length natural. */
 export function natural(x: bigint | number): Bytes {
@@ -46,7 +46,9 @@ export interface WorkItem {
     accumulateGasLimit: bigint;
     exportCount: number;
     payload: Bytes;
-    // Imports and extrinsics: none in phase 1.
+    /** Blobs sent alongside the package; the item declares each one's hash and length. */
+    extrinsics?: Bytes[];
+    // Imports: none yet.
 }
 
 export interface WorkPackage {
@@ -83,7 +85,9 @@ export function encodeWorkPackage(p: WorkPackage): Bytes {
         w.u32(it.service).raw(it.codeHash).u64(it.refineGasLimit).u64(it.accumulateGasLimit).u16(it.exportCount);
         blob(w, it.payload);
         w.raw(natural(0)); // imports
-        w.raw(natural(0)); // extrinsics
+        const xs = it.extrinsics ?? [];
+        w.raw(natural(xs.length));
+        for (const x of xs) w.raw(hash(x)).u32(x.length);
     }
     return w.finish();
 }
@@ -102,4 +106,19 @@ export function decodeNatural(b: Uint8Array, at: number): { value: bigint; size:
     for (let i = l; i >= 1; i--) low = (low << 8n) | BigInt(b[at + i]!);
     const high = BigInt(first & (0xff >> (l + 1)));
     return { value: (high << BigInt(8 * l)) | low, size: 1 + l };
+}
+
+// ---- Envelope: a batch carried in extrinsics (plugport-core/src/envelope.rs) ----
+
+export const ENVELOPE_MAGIC = new TextEncoder().encode('PPX1');
+
+export function encodeEnvelope(extrinsicCount: number, totalLen: number): Bytes {
+    return new Writer().raw(ENVELOPE_MAGIC).u32(extrinsicCount).u32(totalLen).finish();
+}
+
+/** Split `data` into chunks of at most `size` bytes. */
+export function chunk(data: Bytes, size: number): Bytes[] {
+    const out: Bytes[] = [];
+    for (let at = 0; at < data.length; at += size) out.push(data.subarray(at, at + size));
+    return out;
 }

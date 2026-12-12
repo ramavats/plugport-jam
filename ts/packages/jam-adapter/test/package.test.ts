@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { toHex } from '../src/bytes.js';
-import { type WorkItem, type WorkPackage, encodeWorkPackage, natural } from '../src/package.js';
+import { type WorkItem, type WorkPackage, encodeEnvelope, encodeWorkPackage, natural } from '../src/package.js';
 
 const vectors = JSON.parse(readFileSync(new URL('../../../../test-vectors/work-package-v1.json', import.meta.url), 'utf8'));
 const h = (b: number) => new Uint8Array(32).fill(b);
@@ -39,6 +39,15 @@ const cases: Record<string, WorkPackage> = {
     'one small item': pkg([item(42, new TextEncoder().encode('hello'), 1, 5_000_000_000n, 10_000_000n)], []),
     'payload over 128 and 16384 bytes, many exports': pkg([item(42, new Uint8Array(20_000).fill(0xab), 6, 1n << 40n, 1n << 20n)], []),
     'two items and a prerequisite': pkg([item(42, new Uint8Array(200).fill(1), 2, 7n, 8n), item(7, new Uint8Array(), 0, 9n, 10n)], [h(0x99)]),
+    'envelope payload with three extrinsics': pkg(
+        [
+            {
+                ...item(42, encodeEnvelope(3, 256), 70, 1_000_000_000n, 10_000_000n),
+                extrinsics: [new Uint8Array(100_000).fill(0x11), new Uint8Array(100_000).fill(0x22), new Uint8Array(62_144).fill(0x33)],
+            },
+        ],
+        [],
+    ),
 };
 
 describe('work package encoding', () => {

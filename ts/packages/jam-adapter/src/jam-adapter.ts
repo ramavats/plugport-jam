@@ -29,10 +29,17 @@ export interface JamAdapterOptions {
     maxOpsPerBatch?: number;
     /**
      * Payload budget per batch (body, signature and proofs). Defaults to
-     * 180 KiB, which keeps the encoded work package under the 200 KiB that
-     * PolkaJAM tooling uses. A single batchWrite larger than this is refused.
+     * 4 MiB: batches over 64 KiB travel in work-item extrinsics, and 4 MiB of
+     * value bytes costs about 840M refine gas against the 1B budget measured
+     * on PolkaJAM v0.2.0. A single batchWrite larger than this is refused.
      */
     maxPayloadBytes?: number;
+    /**
+     * Estimated refine gas per batch. Batches close before the estimate
+     * passes this. Defaults to 800M of the 1B budget; the estimate itself is
+     * deliberately pessimistic (see GAS in this file).
+     */
+    maxRefineGas?: number;
     /** Resubmissions of one batch before the adapter halts. */
     maxRetries?: number;
     retryDelayMs?: number;
@@ -48,6 +55,7 @@ interface OpenBatch {
     proofs: Proof[];
     startRoot: Bytes;
     bytes: number;
+    gas: number;
     waiters: Waiter[];
     timer: ReturnType<typeof setTimeout> | null;
 }
@@ -73,6 +81,14 @@ export class AdapterHaltedError extends Error {}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Refine gas model, from measurements on PolkaJAM v0.2.0 (docs/07): ~3.1M
+ * fixed (mostly the signature check), ~267k per small put with a ~300-key
+ * tree, ~197 per value byte. Per-op cost grows with tree depth (log2 of the
+ * key count), so perOp is set for trees about 2.5x deeper than measured.
+ */
+const GAS = { fixed: 5_000_000, perOp: 650_000, perByte: 220 } as const;
+
 /** Header (149) and signature (64). */
 const BATCH_OVERHEAD = 213;
 /** depth (2) + bitmap (32) + 48 siblings + terminal (65) + neighbor (65). */
@@ -88,6 +104,7 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
     private readonly windowMs: number;
     private readonly maxOps: number;
     private readonly maxPayload: number;
+    private readonly maxGas: number;
     private readonly maxRetries: number;
     private readonly retryDelayMs: number;
 
@@ -112,8 +129,11 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         this.shard = shardId(opts.shardName);
         this.ack = opts.ack ?? 'local';
         this.windowMs = opts.batchWindowMs ?? 6000;
-        this.maxOps = Math.min(opts.maxOpsPerBatch ?? LIMITS.maxOps, LIMITS.maxOps);
-        this.maxPayload = Math.min(opts.maxPayloadBytes ?? 180 * 1024, LIMITS.maxRecordLen);
+        // ~268k refine gas per small put at shallow trees, growing with depth:
+        // 1024 ops stays well inside the 1B budget.
+        this.maxOps = Math.min(opts.maxOpsPerBatch ?? 1024, LIMITS.maxOps);
+        this.maxPayload = Math.min(opts.maxPayloadBytes ?? 4 * 1024 * 1024, LIMITS.maxRecordLen);
+        this.maxGas = opts.maxRefineGas ?? 800_000_000;
         this.maxRetries = opts.maxRetries ?? 5;
         this.retryDelayMs = opts.retryDelayMs ?? 1000;
     }
@@ -224,16 +244,24 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         // Upper estimate of what these ops add to the payload: the op itself
         // plus a proof of at most 48 non-zero siblings (a tree of ~2^48 keys).
         const size = ops.reduce((n, o) => n + opBytes(o) + PROOF_BUDGET, 0);
+        const gas = ops.reduce((n, o) => n + GAS.perOp + GAS.perByte * opBytes(o), 0);
         if (BATCH_OVERHEAD + size > this.maxPayload) {
             throw new Error(`batchWrite needs about ${size} payload bytes; one batch holds ${this.maxPayload}`);
         }
+        if (GAS.fixed + gas > this.maxGas) {
+            throw new Error(`batchWrite needs about ${gas} refine gas; one batch is budgeted ${this.maxGas}`);
+        }
         // Keep a batchWrite inside one batch so it stays atomic on-chain.
-        if (this.open && (this.open.ops.length + ops.length > this.maxOps || this.open.bytes + size > this.maxPayload)) {
+        if (
+            this.open &&
+            (this.open.ops.length + ops.length > this.maxOps || this.open.bytes + size > this.maxPayload || this.open.gas + gas > this.maxGas)
+        ) {
             this.seal();
         }
         const batch = this.ensureOpen();
         for (const op of ops) this.apply(op, batch);
         batch.bytes += size;
+        batch.gas += gas;
 
         if (this.ack === 'anchored') {
             await new Promise<void>((resolve, reject) => batch.waiters.push({ resolve, reject }));
@@ -292,7 +320,7 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
 
     private ensureOpen(): OpenBatch {
         if (!this.open) {
-            const b: OpenBatch = { ops: [], proofs: [], startRoot: this.tree.root, bytes: BATCH_OVERHEAD, waiters: [], timer: null };
+            const b: OpenBatch = { ops: [], proofs: [], startRoot: this.tree.root, bytes: BATCH_OVERHEAD, gas: GAS.fixed, waiters: [], timer: null };
             b.timer = setTimeout(() => {
                 if (this.open === b) this.seal();
             }, this.windowMs);

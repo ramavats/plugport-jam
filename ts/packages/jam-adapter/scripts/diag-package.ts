@@ -19,11 +19,11 @@ const proof = tree.prove(hash(key));
 tree = tree.put(hash(key), hash(value));
 const batch = signBatch(crypto.getRandomValues(new Uint8Array(32)), { serviceId: cfg.serviceId, shard: shardId(`diag-${Date.now()}`), seq: 1n, prevRoot: new Uint8Array(32), newRoot: tree.root }, [{ op: 'put', key, value }], [proof]);
 
-const pkg = await sub.buildPackage(batch);
+const { pkg, extrinsics } = await sub.buildPackage(batch);
 const pkgHash = hash(pkg);
 const anchor = pkg.subarray(36, 68);
 console.log(`package ${toHex(pkgHash)} (${pkg.length} bytes), exports ${batch.segmentCount}`);
-await rpc.submitWorkPackage(0, pkg);
+await rpc.submitWorkPackage(0, pkg, extrinsics);
 for (let i = 0; i < 40; i++) {
     await new Promise((r) => setTimeout(r, 3000));
     const best = await rpc.bestBlock();

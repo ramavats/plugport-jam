@@ -39,6 +39,21 @@ describe('JamRpcSubmitter against a JIP-2 node', () => {
         expect(verifyRead(onChain!.root, 'doc:users:big', read.value, read.proof)).toBe(true);
     });
 
+    it('sends large batches through extrinsics', async () => {
+        const { kv, submitter } = await setup();
+        // Five 500 KB documents in one atomic write: ~2.5 MB, far past the 200 KiB package cap.
+        await kv.batchWrite(
+            [0, 1, 2, 3, 4].map((i) => ({ key: `doc:files:${i}`, value: Buffer.alloc(500_000, i) })),
+            [],
+        );
+        await kv.flush();
+        expect(node.log).toEqual(['committed']);
+        expect(node.maxExtrinsicBytes).toBeGreaterThan(2_500_000);
+        const onChain = await submitter.readShard(kv.shard);
+        const read = await kv.getWithProof('doc:files:3');
+        expect(verifyRead(onChain!.root, 'doc:files:3', read.value, read.proof)).toBe(true);
+    });
+
     it('resubmits when a package is dropped', async () => {
         const { kv } = await setup();
         node.dropNext = 1;

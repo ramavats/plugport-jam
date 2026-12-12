@@ -16,6 +16,8 @@ export interface ProtocolParameters {
     max_accumulate_gas: number;
     max_input?: number;
     max_work_items?: number;
+    max_extrinsics?: number;
+    max_exports?: number;
     [k: string]: unknown;
 }
 

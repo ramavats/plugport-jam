@@ -86,7 +86,7 @@ Batches over 64 KiB now travel in work-item extrinsics of at most 1 MiB each, be
 1. `finalizedBlock`, `parent`, `stateRoot`, `beefyRoot` fill the refine context. `serviceData` gives the service's code hash (bytes 1–32).
 2. It encodes a one-item work package that declares the batch's export count. `ts/.../src/package.ts` matches `jam-types`' own encoder byte-for-byte (`test-vectors/work-package-v1.json`).
 3. `submitWorkPackage` returns once a guarantor accepts the package. It says nothing about refine or accumulate.
-4. The submitter polls `serviceValue(head, service, "shard/" ‖ shard)` until the entry shows this batch's seq and record hash (committed), the same seq with a different record (rejected), or the timeout passes (retry).
+4. The submitter polls `serviceValue(head, service, "shard/" ‖ signer ‖ shard)` until the entry shows this batch's seq and record hash (committed), the same seq with a different record (rejected), or the timeout passes (retry).
 
 Why not `jamt item`: it always declares zero exports, and our refine exports the batch to DA. JAM treats a mismatch as an error, so the item would never accumulate.
 
@@ -155,6 +155,10 @@ Both are fixed in `gateway/`:
 2. **`countDocuments()` returned 0.** Drivers send it as an aggregate with `$group`, which the aggregate handlers (wire and HTTP) skipped. New `aggregation-group.ts` implements `$group`: `_id` as a constant, `"$path"` or an object of those, with `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$count`. Expressions and other operators get an error reply rather than a wrong answer (on the wire, an `ok: 0` reply, not a dropped connection).
 
 Verification: the full server suite passed (50 files, 549 tests) eslint is clean, and the real MongoDB driver against the patched gateway passed insertMany(200), `countDocuments` (plain, filtered, limited, empty), `$group`, and an error for an unsupported operator.
+
+### Shard ownership (2026-12-12)
+
+The service now keys each shard's entry by `"shard/" ‖ signer ‖ shard` instead of `"shard/" ‖ shard`, so another key can't claim a shard name before its owner (it gets its own, separate shard). Redeployed as **service 6**; services 3 to 5 use the old layout. `GET /api/v1/jam/status` reports the gateway's `signer`. On service 6, `gateway-e2e.ts` and a restart check pass.
 
 ### Restarts (2026-12-12)
 

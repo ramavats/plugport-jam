@@ -45,6 +45,6 @@ for (let i = 0; i < 40; i++) {
         console.log(`slot ${best.slot}: ${(e as Error).message}`);
     }
 }
-const s = await sub.readShard(batch.header.shard);
+const s = await sub.readShard(batch.header.shard, batch.header.signer);
 console.log('shard state:', s ? { seq: String(s.seq), root: toHex(s.root) } : null);
 rpc.close();

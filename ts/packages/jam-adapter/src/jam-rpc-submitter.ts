@@ -53,8 +53,9 @@ export interface ShardOnChain {
     lastRecordHash: Bytes;
 }
 
-export function shardStorageKey(shard: Bytes): Bytes {
-    return new Writer().raw(new TextEncoder().encode('shard/')).raw(shard).finish();
+/** Where the service keeps a shard's entry: `"shard/" ‖ signer ‖ shard`. Shards are namespaced by their signing key. */
+export function shardStorageKey(signer: Bytes, shard: Bytes): Bytes {
+    return new Writer().raw(new TextEncoder().encode('shard/')).raw(signer).raw(shard).finish();
 }
 
 export function decodeShardState(b: Bytes): ShardOnChain {
@@ -102,13 +103,13 @@ export class JamRpcSubmitter implements Submitter {
         return b.header_hash;
     }
 
-    async readShard(shard: Bytes): Promise<ShardOnChain | null> {
-        const v = await this.rpc.serviceValue(await this.head(), this.o.serviceId, shardStorageKey(shard));
+    async readShard(shard: Bytes, signer: Bytes): Promise<ShardOnChain | null> {
+        const v = await this.rpc.serviceValue(await this.head(), this.o.serviceId, shardStorageKey(signer, shard));
         return v === null ? null : decodeShardState(v);
     }
 
-    async shardState(shard: Bytes) {
-        const s = await this.readShard(shard);
+    async shardState(shard: Bytes, signer: Bytes) {
+        const s = await this.readShard(shard, signer);
         return s ? { seq: s.seq, root: s.root, signer: s.signer } : null;
     }
 
@@ -167,7 +168,7 @@ export class JamRpcSubmitter implements Submitter {
     async submit(batch: SignedBatch): Promise<SubmitResult> {
         const seq = batch.header.seq;
         // An earlier attempt may have landed after we gave up on it.
-        const before = await this.readShard(batch.header.shard);
+        const before = await this.readShard(batch.header.shard, batch.header.signer);
         const verdict = this.judge(before, batch);
         if (verdict) return verdict;
 
@@ -192,7 +193,7 @@ export class JamRpcSubmitter implements Submitter {
             await sleep(this.o.pollMs);
             let s: ShardOnChain | null;
             try {
-                s = await this.readShard(batch.header.shard);
+                s = await this.readShard(batch.header.shard, batch.header.signer);
             } catch (e) {
                 this.log(`batch seq ${seq}: state read failed: ${(e as Error).message}`);
                 continue;

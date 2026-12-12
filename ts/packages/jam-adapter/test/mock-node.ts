@@ -113,8 +113,7 @@ export class MockNode {
                 return params[1] === this.serviceId ? b64(new Writer().u8(0).raw(CODE_HASH).raw(new Uint8Array(40)).finish()) : null;
             case 'serviceValue': {
                 const key = unb64(params[2] as string);
-                const shard = key.subarray(6);
-                const s = this.sim.shardRecord(shard);
+                const s = this.sim.shardRecord(key.subarray(6, 38), key.subarray(38));
                 if (!s) return null;
                 return b64(new Writer().u64(s.seq).raw(s.root).raw(s.signer).raw(s.lastRecordHash).finish());
             }

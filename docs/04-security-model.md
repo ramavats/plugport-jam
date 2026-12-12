@@ -23,7 +23,7 @@ For each shard, JAM guarantees:
 | Replay of an old batch | `seq` must be exactly `stored + 1`, and `prev_root` must match |
 | Replay against another deployment of the service | `service_id` is in the signed body and checked in refine |
 | Malicious witnesses producing a wrong root | Refine recomputes every transition from the proofs; the shortcut-leaf neighbor proof is checked by hash; claimed `new_root` must equal the computed one |
-| Squatting a shard name before the real owner | First-writer claim is a race. Mitigation for phase 2: shard ids derived from the owner's key (`H(domain ‖ signer ‖ name)`) or an admin-authorized registry |
+| Squatting a shard name before the real owner | Solved (phase 2): the service keys each shard's entry by `signer ‖ shard`. Another key writing the same name creates its own, separate shard; readers look shards up by owner key and name |
 | Gateway signing key leak | Phase 4 rotation op. Until then: keep the key in an HSM or KMS, and use one key per environment |
 | Leaking private collection keys | Private collections need key names hashed or encrypted before they reach the adapter. PlugPort already does this for its registry (`metadata-cipher.ts`); the JAM adapter must get the same treatment before private collections are routed to it |
 | Refine resource exhaustion | Hard limits on op count, key and value size, and record size, checked before any hashing |

@@ -126,7 +126,8 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
     private readonly maxGas: number;
     private readonly maxRetries: number;
     private readonly retryDelayMs: number;
-    private readonly signer: Bytes;
+    /** The gateway's batch-signing public key. Shards are namespaced by it on-chain. */
+    readonly signer: Bytes;
     private readonly ckptEvery: number;
     private readonly ckptBytes: number;
     private store: ReplicaStore | null = null;
@@ -175,12 +176,7 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
      */
     static async open(opts: JamAdapterOptions): Promise<JamAdapter> {
         const a = new JamAdapter(opts);
-        const onChain = await opts.submitter.shardState(a.shard);
-        if (onChain?.signer && !eq(onChain.signer, a.signer)) {
-            throw new ReplicaRecoveryError(
-                `shard "${opts.shardName}" is written by another key (${toHex(onChain.signer).slice(0, 16)}...), not this gateway's (${toHex(a.signer).slice(0, 16)}...)`,
-            );
-        }
+        const onChain = await opts.submitter.shardState(a.shard, a.signer);
         if (opts.dataDir) {
             const { store, recovered } = await ReplicaStore.open(opts.dataDir, a.shard);
             a.store = store;
@@ -217,7 +213,7 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         const chainSeq = chain?.seq ?? 0n;
         const chainRoot = chain?.root ?? ZERO;
         if (chainSeq < snapSeq) {
-            throw fail(`local snapshot is at seq ${snapSeq} but the chain is at ${chainSeq} (different service or chain?)`);
+            throw fail(`local snapshot is at seq ${snapSeq} but the chain is at ${chainSeq} (different service, chain or signing key?)`);
         }
         let anchored: { tree: SparseMerkleTree; data: Map<string, Buffer> } | null = chainSeq === snapSeq ? { tree, data: new Map(data) } : null;
         const pending: SealedBatch[] = [];

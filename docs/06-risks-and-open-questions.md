@@ -16,7 +16,7 @@
 
 ## Open questions
 
-1. **Shard naming and ownership.** First-writer claim is simple but can be squatted. Derive shard ids from the owner's key, or keep an admin-managed registry?
+1. **Shard naming and ownership.** Decided: shards are namespaced by signing key on-chain, so names can't be squatted. Open: moving a shard to a new key (rotation) needs a transfer op, planned for phase 4.
 2. **Which shard holds collection metadata?** PlugPort writes `meta:` keys that are not tied to a single collection. These need a home that doesn't break atomicity for collection create and drop.
 3. **Who runs replicas besides PlugPort?** Third-party replicas strengthen the durability story but need an incentive.
 4. **Coretime source.** Bulk coretime for steady load, on-demand for bursts, or a mix?

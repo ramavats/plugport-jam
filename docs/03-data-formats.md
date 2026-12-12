@@ -148,11 +148,11 @@ Checkpoints (every 64 committed batches, at 64 MiB of WAL, and on close) write t
 
 | Key | Value |
 |---|---|
-| `"shard/" ‖ shard` | `seq u64 ‖ root [32] ‖ signer [32] ‖ last_record_hash [32]` (104 bytes) |
+| `"shard/" ‖ signer ‖ shard` | `seq u64 ‖ root [32] ‖ signer [32] ‖ last_record_hash [32]` (104 bytes) |
 
 Accumulate rules, applied to each accepted refine output in order:
 
-1. No entry for the shard: accept only if `seq == 1` and `prev_root == ZERO`. The batch's signer becomes the shard's signer (first-writer claim, like `collection-claims.ts`).
+1. No entry for `(signer, shard)`: accept only if `seq == 1` and `prev_root == ZERO`. Shards are namespaced by signer, so the same name under another key is a different shard and can't be squatted. Readers need both the owner's public key and the shard id.
 2. Entry exists: accept only if `signer` matches, `seq == stored.seq + 1` and `prev_root == stored.root`.
 3. On accept: store `{seq, new_root, signer, record_hash}`.
 4. Anything else is ignored. A retried batch that was already accepted fails rule 2 harmlessly.

@@ -31,7 +31,7 @@ describe('JamRpcSubmitter against a JIP-2 node', () => {
         await kv.flush();
 
         expect(node.log).toEqual(['committed', 'committed']);
-        const onChain = await submitter.readShard(kv.shard);
+        const onChain = await submitter.readShard(kv.shard, kv.signer);
         expect(onChain?.seq).toBe(2n);
         expect(eq(onChain!.root, kv.anchored.root)).toBe(true);
 
@@ -49,7 +49,7 @@ describe('JamRpcSubmitter against a JIP-2 node', () => {
         await kv.flush();
         expect(node.log).toEqual(['committed']);
         expect(node.maxExtrinsicBytes).toBeGreaterThan(2_500_000);
-        const onChain = await submitter.readShard(kv.shard);
+        const onChain = await submitter.readShard(kv.shard, kv.signer);
         const read = await kv.getWithProof('doc:files:3');
         expect(verifyRead(onChain!.root, 'doc:files:3', read.value, read.proof)).toBe(true);
     });
@@ -64,9 +64,9 @@ describe('JamRpcSubmitter against a JIP-2 node', () => {
 
     it('reports a batch as rejected when another writer owns the seq', async () => {
         const { kv } = await setup();
-        // Another gateway with a different key takes seq 1 first.
+        // Another gateway with the same key (a second instance) takes seq 1 first.
         const otherSubmitter = new JamRpcSubmitter({ rpc, serviceId: SERVICE, authorizerCodeHash: AUTHORIZER, pollMs: 10, commitTimeoutMs: 500 });
-        const other = await JamAdapter.open({ serviceId: SERVICE, shardName: 'users', signingSeed: new Uint8Array(32).fill(9), submitter: otherSubmitter, batchWindowMs: 5 });
+        const other = await JamAdapter.open({ serviceId: SERVICE, shardName: 'users', signingSeed: new Uint8Array(32).fill(7), submitter: otherSubmitter, batchWindowMs: 5 });
         await other.put('x', Buffer.from('1'));
         await other.flush();
         await kv.put('y', Buffer.from('2'));

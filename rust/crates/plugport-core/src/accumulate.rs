@@ -49,9 +49,15 @@ impl ShardState {
     }
 }
 
-pub fn shard_key(shard: &Hash) -> Vec<u8> {
-    let mut k = Vec::with_capacity(SHARD_PREFIX.len() + 32);
+/// Storage key of a shard's entry: `"shard/" ‖ signer ‖ shard`.
+///
+/// Shards are namespaced by the key that signs them, so nobody can claim a
+/// shard name before its owner does: the same name under another key is a
+/// different shard.
+pub fn shard_key(signer: &[u8; 32], shard: &Hash) -> Vec<u8> {
+    let mut k = Vec::with_capacity(SHARD_PREFIX.len() + 64);
     k.extend_from_slice(SHARD_PREFIX);
+    k.extend_from_slice(signer);
     k.extend_from_slice(shard);
     k
 }
@@ -74,11 +80,11 @@ pub fn apply<S: Storage>(store: &mut S, output: &[u8]) -> Outcome {
         Ok(a) => a,
         Err(code) => return Outcome::RefineRejected(code),
     };
-    let key = shard_key(&a.shard);
+    let key = shard_key(&a.signer, &a.shard);
     let current = store.get(&key).and_then(|b| ShardState::decode(&b));
     match &current {
         None => {
-            // First batch claims the shard.
+            // First batch starts the shard.
             if a.seq != 1 {
                 return Outcome::WrongSeq { expected: 1, got: a.seq };
             }
@@ -87,6 +93,8 @@ pub fn apply<S: Storage>(store: &mut S, output: &[u8]) -> Outcome {
             }
         }
         Some(s) => {
+            // Can't differ while the key includes the signer; kept in case
+            // signer rotation (phase 4) changes that.
             if s.signer != a.signer {
                 return Outcome::WrongSigner;
             }

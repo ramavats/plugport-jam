@@ -19,7 +19,7 @@ const tmp = () => mkdtemp(join(tmpdir(), 'pp-replica-'));
  */
 function dyingSubmitter(jam: SimulatedJam, land: boolean): Submitter {
     return {
-        shardState: (s) => jam.shardState(s),
+        shardState: (s, k) => jam.shardState(s, k),
         submit: async (batch: SignedBatch) => {
             if (land) await jam.submit(batch);
             return new Promise(() => {});
@@ -46,19 +46,19 @@ describe('replica store', () => {
         await kv.close();
         const before = await dump(kv);
 
-        const seq = (await jam.shardState(kv.shard))!.seq;
+        const seq = (await jam.shardState(kv.shard, kv.signer))!.seq;
         const again = await JamAdapter.open(opts(dir, jam));
         expect(await dump(again)).toEqual(before);
         expect(again.anchored.seq).toBe(seq);
-        expect(eq(again.anchored.root, (await jam.shardState(again.shard))!.root)).toBe(true);
+        expect(eq(again.anchored.root, (await jam.shardState(again.shard, again.signer))!.root)).toBe(true);
         // After close the WAL holds only its header: everything is in the snapshot.
         expect((await stat(join(dir, `wal-${seq}.log`))).size).toBeLessThan(64);
 
         await again.put('doc:new', b('x'));
         await again.flush();
-        expect((await jam.shardState(again.shard))!.seq).toBe(seq + 1n);
+        expect((await jam.shardState(again.shard, again.signer))!.seq).toBe(seq + 1n);
         const proof = await again.getWithProof('doc:3');
-        expect(verifyRead((await jam.shardState(again.shard))!.root, 'doc:3', b('three'), proof.proof)).toBe(true);
+        expect(verifyRead((await jam.shardState(again.shard, again.signer))!.root, 'doc:3', b('three'), proof.proof)).toBe(true);
     });
 
     it('resubmits sealed batches and the open batch after a crash', async () => {
@@ -69,12 +69,12 @@ describe('replica store', () => {
         await crashed.put('b', b('2'));
         void crashed.flush(); // seals batch 1; its submission never returns
         await crashed.batchWrite([{ key: 'c', value: b('3') }], ['a']); // open batch, never sealed
-        expect(await jam.shardState(crashed.shard)).toBeNull();
+        expect(await jam.shardState(crashed.shard, crashed.signer)).toBeNull();
 
         const kv = await JamAdapter.open(opts(dir, jam));
         expect(await dump(kv)).toEqual(['b=2', 'c=3']);
         await kv.flush();
-        const chain = (await jam.shardState(kv.shard))!;
+        const chain = (await jam.shardState(kv.shard, kv.signer))!;
         expect(chain.seq).toBe(2n);
         expect(eq(chain.root, kv.anchored.root)).toBe(true);
     });
@@ -86,14 +86,14 @@ describe('replica store', () => {
         await crashed.put('a', b('1'));
         void crashed.flush();
         await new Promise((r) => setTimeout(r, 20));
-        expect((await jam.shardState(crashed.shard))!.seq).toBe(1n);
+        expect((await jam.shardState(crashed.shard, crashed.signer))!.seq).toBe(1n);
 
         const kv = await JamAdapter.open(opts(dir, jam));
         expect(kv.anchored.seq).toBe(1n);
         expect(kv.pendingBatches).toBe(0);
         await kv.put('b', b('2'));
         await kv.flush();
-        expect((await jam.shardState(kv.shard))!.seq).toBe(2n);
+        expect((await jam.shardState(kv.shard, kv.signer))!.seq).toBe(2n);
     });
 
     it('checkpoints as batches commit and keeps the WAL short', async () => {
@@ -138,8 +138,8 @@ describe('replica store', () => {
         // No replica for a shard that has state.
         await expect(JamAdapter.open(opts(await tmp(), jam))).rejects.toThrow(/only reaches 0/);
         await expect(JamAdapter.open({ ...opts('', jam), dataDir: undefined })).rejects.toThrow(ReplicaRecoveryError);
-        // Another key.
-        await expect(JamAdapter.open(opts(dir, jam, { signingSeed: seed(8) }))).rejects.toThrow(/another key/);
+        // Another key: on-chain that is a different, empty shard.
+        await expect(JamAdapter.open(opts(dir, jam, { signingSeed: seed(8) }))).rejects.toThrow(/signing key/);
         // A different chain, where the shard is unclaimed.
         await expect(JamAdapter.open(opts(dir, new SimulatedJam(SERVICE)))).rejects.toThrow(/chain is at 0/);
         // Another shard's directory.

@@ -42,7 +42,7 @@ await kv.batchWrite([0, 1, 2, 3, 4].map((i) => ({ key: `doc:e2e:file${i}`, value
 await kv.flush();
 console.log(`batch 3 (5 x 400 KB in one atomic write, via extrinsics) committed in ${Date.now() - t2} ms`);
 
-const onChain = await submitter.readShard(kv.shard);
+const onChain = await submitter.readShard(kv.shard, kv.signer);
 if (!onChain || onChain.seq !== 3n || toHex(onChain.root) !== toHex(kv.anchored.root)) {
     throw new Error(`on-chain state does not match: ${JSON.stringify(onChain && { seq: String(onChain.seq), root: toHex(onChain.root) })}`);
 }

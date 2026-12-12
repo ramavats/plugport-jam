@@ -28,6 +28,7 @@ async function status() {
     return (await (await fetch(`${HTTP}/api/v1/jam/status`)).json()) as {
         service: number;
         shard: string;
+        signer: string;
         pendingBatches: number;
         committed: { seq: string; root: string };
     };
@@ -55,7 +56,7 @@ if (mode === 'write') {
     if (s.pendingBatches > 0) throw new Error('batches still pending after 120 s');
     const rpc = new JamRpc(RPC);
     const best = await rpc.bestBlock();
-    const raw = await rpc.serviceValue(best.header_hash, s.service, shardStorageKey(fromHex(s.shard)));
+    const raw = await rpc.serviceValue(best.header_hash, s.service, shardStorageKey(fromHex(s.signer), fromHex(s.shard)));
     rpc.close();
     const chain = decodeShardState(raw!);
     const root = Buffer.from(chain.root).toString('hex');

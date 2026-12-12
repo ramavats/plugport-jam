@@ -115,6 +115,6 @@ With `local`, the gateway is the single writer for its shards, so a batch can on
 | `tx-sequencer.ts` nonce management | Not needed: no account nonces; ordering via per-shard `seq` |
 | Gas-station MON balance monitoring | Coretime and service-balance monitoring |
 | `meta:kv-registry:{seq}` plaintext key log | Not needed: batches carry plaintext keys, and the replica rebuilds from them |
-| `collection-claims.ts` first-writer claims | First valid batch on a shard registers its signer |
+| `collection-claims.ts` first-writer claims | Shards are namespaced by signing key on-chain (`"shard/" ‖ signer ‖ shard`), so a name can't be claimed by anyone else |
 | AES-GCM private collections | Unchanged: ciphertext goes into batches and DA |
 | `PlugPortMessageBroker.sol` pub/sub | Out of scope for phase 1; subscribers watch accumulated batches |

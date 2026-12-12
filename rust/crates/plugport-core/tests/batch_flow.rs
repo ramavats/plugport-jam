@@ -71,16 +71,32 @@ fn out_of_order_batch_is_ignored() {
 }
 
 #[test]
-fn other_signer_cannot_write_to_claimed_shard() {
+fn shards_are_namespaced_by_signer() {
+    use plugport_core::accumulate::{shard_key, ShardState};
     let owner = test_key();
-    let intruder = SigningKey::from_bytes(&[9u8; 32]);
+    let other = SigningKey::from_bytes(&[9u8; 32]);
     let shard = shard_id("users");
-    let mut tree = RefTree::new();
     let mut store = MemStore::default();
+
+    // Someone else writing the same shard name first doesn't take it over.
+    let mut squat_tree = RefTree::new();
+    let s1 = build_batch(&other, SERVICE, shard, 1, &mut squat_tree, &[put("a", "pwned")]);
+    assert!(matches!(run(&mut store, &s1), Outcome::Committed { .. }));
+
+    let mut tree = RefTree::new();
     let b1 = build_batch(&owner, SERVICE, shard, 1, &mut tree, &[put("a", "1")]);
     assert!(matches!(run(&mut store, &b1), Outcome::Committed { .. }));
-    let b2 = build_batch(&intruder, SERVICE, shard, 2, &mut tree, &[put("a", "pwned")]);
-    assert_eq!(run(&mut store, &b2), Outcome::WrongSigner);
+
+    // A batch from the other key that follows the owner's state lands in the
+    // other key's namespace, where it doesn't fit.
+    let mut forged_tree = tree.clone();
+    let s2 = build_batch(&other, SERVICE, shard, 2, &mut forged_tree, &[put("a", "pwned")]);
+    assert_eq!(run(&mut store, &s2), Outcome::PrevRootMismatch);
+
+    let owned = ShardState::decode(&store.0[&shard_key(&owner.verifying_key().to_bytes(), &shard)]).unwrap();
+    assert_eq!((owned.seq, owned.root), (1, tree.root()));
+    let squatted = ShardState::decode(&store.0[&shard_key(&other.verifying_key().to_bytes(), &shard)]).unwrap();
+    assert_eq!((squatted.seq, squatted.root), (1, squat_tree.root()));
 }
 
 #[test]

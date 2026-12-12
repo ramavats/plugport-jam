@@ -44,7 +44,7 @@ describe('JamAdapter', () => {
         await kv.flush();
         await kv.batchWrite([{ key: 'idx:users:i:n5\x1f5', value: b('') }], ['doc:users:3']);
         await kv.flush();
-        const chain = await jam.shardState(kv.shard);
+        const chain = await jam.shardState(kv.shard, kv.signer);
         expect(chain?.seq).toBe(2n);
         expect(eq(chain!.root, kv.anchored.root)).toBe(true);
         expect(kv.pendingBatches).toBe(0);
@@ -54,7 +54,7 @@ describe('JamAdapter', () => {
         const { jam, kv } = await setup();
         await kv.put('doc:users:1', b('alice'));
         await kv.flush();
-        const root = (await jam.shardState(kv.shard))!.root;
+        const root = (await jam.shardState(kv.shard, kv.signer))!.root;
 
         const present = await kv.getWithProof('doc:users:1');
         expect(present.pending).toBe(false);
@@ -75,7 +75,7 @@ describe('JamAdapter', () => {
     it('anchored mode resolves only after commit', async () => {
         const { jam, kv } = await setup({ ack: 'anchored' });
         await kv.put('k', b('v'));
-        expect((await jam.shardState(kv.shard))?.seq).toBe(1n);
+        expect((await jam.shardState(kv.shard, kv.signer))?.seq).toBe(1n);
     });
 
     it('resubmits a batch that did not land', async () => {
@@ -83,7 +83,7 @@ describe('JamAdapter', () => {
         jam.failNext = 2;
         await kv.put('k', b('v'));
         await kv.flush();
-        expect((await jam.shardState(kv.shard))?.seq).toBe(1n);
+        expect((await jam.shardState(kv.shard, kv.signer))?.seq).toBe(1n);
     });
 
     it('keeps one batchWrite in a single batch', async () => {
@@ -92,7 +92,7 @@ describe('JamAdapter', () => {
         // 8 + 5 > 10, so the open batch is sealed first and these 5 go together.
         await kv.batchWrite([0, 1, 2, 3, 4].map((i) => ({ key: `b${i}`, value: b('y') })), []);
         await kv.flush();
-        expect((await jam.shardState(kv.shard))?.seq).toBe(2n);
+        expect((await jam.shardState(kv.shard, kv.signer))?.seq).toBe(2n);
         await expect(kv.batchWrite(Array.from({ length: 11 }, (_, i) => ({ key: `c${i}`, value: b('z') })), [])).rejects.toThrow(/batch limit/);
         // Default op limit is 1024 per batch.
         const dflt = await JamAdapter.open({ serviceId: SERVICE, shardName: 'd', signingSeed: seed(7), submitter: jam, batchWindowMs: 5 });
@@ -102,15 +102,28 @@ describe('JamAdapter', () => {
 
     it('halts when the chain refuses a batch', async () => {
         const jam = new SimulatedJam(SERVICE);
-        // Both adapters see the shard as free when they open.
+        // Two gateways with the same key both see the shard as new when they open.
         const late = await JamAdapter.open({ serviceId: SERVICE, shardName: 'users', signingSeed: seed(7), submitter: jam, batchWindowMs: 5 });
-        const squatter = await JamAdapter.open({ serviceId: SERVICE, shardName: 'users', signingSeed: seed(9), submitter: jam, batchWindowMs: 5 });
-        await squatter.put('x', b('1'));
-        await squatter.flush();
+        const twin = await JamAdapter.open({ serviceId: SERVICE, shardName: 'users', signingSeed: seed(7), submitter: jam, batchWindowMs: 5 });
+        await twin.put('x', b('1'));
+        await twin.flush();
 
         await late.put('y', b('2'));
         await expect(late.flush()).rejects.toThrow(AdapterHaltedError);
         await expect(late.put('z', b('3'))).rejects.toThrow(AdapterHaltedError);
+    });
+
+    it("can't be blocked by another key claiming the same shard name", async () => {
+        const jam = new SimulatedJam(SERVICE);
+        const squatter = await JamAdapter.open({ serviceId: SERVICE, shardName: 'users', signingSeed: seed(9), submitter: jam, batchWindowMs: 5 });
+        await squatter.put('x', b('pwned'));
+        await squatter.flush();
+        const owner = await JamAdapter.open({ serviceId: SERVICE, shardName: 'users', signingSeed: seed(7), submitter: jam, batchWindowMs: 5 });
+        expect(owner.anchored.seq).toBe(0n);
+        await owner.put('x', b('mine'));
+        await owner.flush();
+        expect((await jam.shardState(owner.shard, owner.signer))!.seq).toBe(1n);
+        expect(eq((await jam.shardState(owner.shard, owner.signer))!.root, owner.anchored.root)).toBe(true);
     });
 });
 
@@ -121,7 +134,7 @@ describe('JamAdapter payload budget', () => {
         for (let i = 0; i < 6; i++) await kv.put(`doc:${i}`, Buffer.alloc(5_000, 1));
         await kv.flush();
         // ~6.7 KB budget per write, 20 KB per batch: two writes per batch.
-        expect((await jam.shardState(kv.shard))?.seq).toBe(3n);
+        expect((await jam.shardState(kv.shard, kv.signer))?.seq).toBe(3n);
         await expect(kv.put('huge', Buffer.alloc(30_000))).rejects.toThrow(/one batch holds/);
     });
 });
@@ -133,7 +146,7 @@ describe('JamAdapter gas budget', () => {
         // 5M fixed per batch + ~22.7M per 100 KB put (0.65M + 220 gas/byte): two fit in 60M.
         for (let i = 0; i < 4; i++) await kv.put(`doc:${i}`, Buffer.alloc(100_000, 1));
         await kv.flush();
-        expect((await jam.shardState(kv.shard))?.seq).toBe(2n);
+        expect((await jam.shardState(kv.shard, kv.signer))?.seq).toBe(2n);
         await expect(kv.put('huge', Buffer.alloc(300_000))).rejects.toThrow(/refine gas/);
     });
 });

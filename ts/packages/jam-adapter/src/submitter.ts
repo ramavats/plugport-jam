@@ -21,15 +21,14 @@ export type SubmitResult =
 export interface ShardState {
     seq: bigint;
     root: Bytes;
-    /** The key that owns the shard, if the submitter can read it. */
-    signer?: Bytes;
+    signer: Bytes;
 }
 
 export interface Submitter {
     /** Resolves when the batch is committed on-chain or can't be. */
     submit(batch: SignedBatch): Promise<SubmitResult>;
-    /** The committed state of a shard, or null if unclaimed. */
-    shardState(shard: Bytes): Promise<ShardState | null>;
+    /** The committed state of `signer`'s shard, or null if it has none yet. */
+    shardState(shard: Bytes, signer: Bytes): Promise<ShardState | null>;
 }
 
 export interface ShardRecord {
@@ -78,7 +77,7 @@ export class SimulatedJam implements Submitter {
         this.da.set(toHex(recordHash), b.record);
 
         // accumulate
-        const key = toHex(h.shard);
+        const key = stateKey(h.signer, h.shard);
         const cur = this.shards.get(key);
         if (!cur) {
             if (h.seq !== 1n || !eq(h.prevRoot, ZERO)) return { status: 'rejected', reason: `unclaimed shard needs seq 1, got ${h.seq}` };
@@ -95,13 +94,17 @@ export class SimulatedJam implements Submitter {
         return { status: 'committed', seq: h.seq, root };
     }
 
-    async shardState(shard: Bytes) {
-        const s = this.shards.get(toHex(shard));
+    async shardState(shard: Bytes, signer: Bytes) {
+        const s = this.shards.get(stateKey(signer, shard));
         return s ? { seq: s.seq, root: s.root, signer: s.signer } : null;
     }
 
-    /** The full stored entry, as the service keeps it under "shard/<id>". */
-    shardRecord(shard: Bytes): ShardRecord | undefined {
-        return this.shards.get(toHex(shard));
+    /** The full stored entry, as the service keeps it under "shard/" ‖ signer ‖ shard. */
+    shardRecord(signer: Bytes, shard: Bytes): ShardRecord | undefined {
+        return this.shards.get(stateKey(signer, shard));
     }
+}
+
+function stateKey(signer: Bytes, shard: Bytes): string {
+    return toHex(signer) + toHex(shard);
 }

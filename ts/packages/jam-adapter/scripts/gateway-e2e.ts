@@ -23,7 +23,7 @@ async function get<T>(path: string): Promise<T> {
     return (await r.json()) as T;
 }
 
-type Status = { service: number; shard: string; committed: { seq: string; root: string }; pendingBatches: number };
+type Status = { service: number; shard: string; signer: string; committed: { seq: string; root: string }; pendingBatches: number };
 
 // 1. Wire protocol, through the real MongoDB driver
 const client = await MongoClient.connect(MONGO);
@@ -56,7 +56,7 @@ console.log(`all batches committed ${Date.now() - t1} ms after the last write: s
 // 3. Gateway root == on-chain root
 const rpc = new JamRpc(process.env.JAM_RPC ?? 'ws://localhost:19800');
 const sub = new JamRpcSubmitter({ rpc, serviceId: st.service, authorizerCodeHash: new Uint8Array(32) });
-const chain = await sub.readShard(fromHex(st.shard));
+const chain = await sub.readShard(fromHex(st.shard), fromHex(st.signer));
 if (!chain || String(chain.seq) !== st.committed.seq || toHex(chain.root) !== st.committed.root) {
     throw new Error(`chain disagrees: ${JSON.stringify(chain && { seq: String(chain.seq), root: toHex(chain.root) })} vs ${JSON.stringify(st.committed)}`);
 }

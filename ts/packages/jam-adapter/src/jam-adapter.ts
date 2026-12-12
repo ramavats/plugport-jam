@@ -324,15 +324,23 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
         await this.batchWrite([], [...this.data.keys()]);
     }
 
-    /** Atomic: all of it lands in one batch, or (on error) none of it is applied. */
+    /**
+     * All of it is applied to the replica, or (on error) none of it. On-chain
+     * it lands in one batch when it fits in one, so it is atomic there too;
+     * a larger write spreads over consecutive batches (PlugPort's bulk
+     * inserts write up to 5000 documents at once). Only a single op too big
+     * for any batch is refused.
+     */
     async batchWrite(puts: { key: string; value: Buffer | Uint8Array }[], deletes: string[]): Promise<void> {
         if (this.halted) throw this.halted;
         const ops: BatchOp[] = [];
         for (const { key, value } of puts) {
             const k = utf8(key);
+            // InMemoryKVStore takes strings too (Buffer.from); keep that rather than store them empty.
+            const v = typeof value === 'string' ? utf8(value) : new Uint8Array(value);
             if (k.length > LIMITS.maxKeyLen) throw new Error(`key longer than ${LIMITS.maxKeyLen} bytes`);
-            if (value.length > LIMITS.maxValueLen) throw new Error(`value larger than ${LIMITS.maxValueLen} bytes`);
-            ops.push({ op: 'put', key: k, value: new Uint8Array(value) });
+            if (v.length > LIMITS.maxValueLen) throw new Error(`value larger than ${LIMITS.maxValueLen} bytes`);
+            ops.push({ op: 'put', key: k, value: v });
         }
         // Same order as InMemoryKVStore.batchWrite: puts, then deletes. Deleting
         // a missing key is a no-op, and the service rejects proofs for those.
@@ -344,39 +352,52 @@ export class JamAdapter implements KVAdapter, DiagnosticAdapter {
             }
         }
         if (ops.length === 0) return;
-        if (ops.length > this.maxOps) throw new Error(`batchWrite of ${ops.length} ops exceeds the ${this.maxOps}-op batch limit`);
 
-        // Upper estimate of what these ops add to the payload: the op itself
+        // Upper estimate of what each op adds to the payload: the op itself
         // plus a proof of at most 48 non-zero siblings (a tree of ~2^48 keys).
-        const size = ops.reduce((n, o) => n + opBytes(o) + PROOF_BUDGET, 0);
-        const gas = ops.reduce((n, o) => n + GAS.perOp + GAS.perByte * opBytes(o), 0);
-        if (BATCH_OVERHEAD + size > this.maxPayload) {
-            throw new Error(`batchWrite needs about ${size} payload bytes; one batch holds ${this.maxPayload}`);
-        }
-        if (GAS.fixed + gas > this.maxGas) {
-            throw new Error(`batchWrite needs about ${gas} refine gas; one batch is budgeted ${this.maxGas}`);
-        }
-        // Keep a batchWrite inside one batch so it stays atomic on-chain.
-        if (
-            this.open &&
-            (this.open.ops.length + ops.length > this.maxOps || this.open.bytes + size > this.maxPayload || this.open.gas + gas > this.maxGas)
-        ) {
-            this.seal();
-        }
-        const batch = this.ensureOpen();
-        for (const op of ops) this.apply(op, batch);
-        batch.bytes += size;
-        batch.gas += gas;
+        const sizes = ops.map((o) => opBytes(o) + PROOF_BUDGET);
+        const gases = ops.map((o) => GAS.perOp + GAS.perByte * opBytes(o));
+        sizes.forEach((size, i) => {
+            if (BATCH_OVERHEAD + size > this.maxPayload) throw new Error(`a write needs about ${size} payload bytes; one batch holds ${this.maxPayload}`);
+            if (GAS.fixed + gases[i]! > this.maxGas) throw new Error(`a write needs about ${gases[i]} refine gas; one batch is budgeted ${this.maxGas}`);
+        });
+        const total = { ops: ops.length, bytes: sizes.reduce((a, b) => a + b, 0), gas: gases.reduce((a, b) => a + b, 0) };
+        const fits = (b: OpenBatch, add: { ops: number; bytes: number; gas: number }) =>
+            b.ops.length + add.ops <= this.maxOps && b.bytes + add.bytes <= this.maxPayload && b.gas + add.gas <= this.maxGas;
+        const empty = (): OpenBatch => ({ ops: [], proofs: [], startRoot: ZERO, bytes: BATCH_OVERHEAD, gas: GAS.fixed, waiters: [], timer: null });
+        const fitsOne = fits(empty(), total);
+        // Keep a write that fits in one batch inside one batch, so it stays atomic on-chain.
+        if (fitsOne && this.open && !fits(this.open, total)) this.seal();
 
-        const committed = this.ack === 'anchored' ? new Promise<void>((resolve, reject) => batch.waiters.push({ resolve, reject })) : null;
-        committed?.catch(() => {}); // awaited below, unless the WAL write fails first
-        if (this.store) {
-            try {
-                await this.store.appendOps(ops);
-            } catch (e) {
-                this.halt(`could not write the WAL: ${(e as Error).message}`, 'store');
-                throw this.halted;
+        // WAL order must match batch order: a batch's ops records come before
+        // its sealed record, so ops are logged per batch they land in.
+        const logged: Promise<void>[] = [];
+        let group: BatchOp[] = [];
+        let batch = this.ensureOpen();
+        ops.forEach((op, i) => {
+            const add = { ops: 1, bytes: sizes[i]!, gas: gases[i]! };
+            if (batch.ops.length > 0 && !fits(batch, add)) {
+                if (this.store && group.length > 0) logged.push(this.store.appendOps(group));
+                group = [];
+                this.seal();
+                batch = this.ensureOpen();
             }
+            this.apply(op, batch);
+            batch.bytes += add.bytes;
+            batch.gas += add.gas;
+            group.push(op);
+        });
+        if (this.store && group.length > 0) logged.push(this.store.appendOps(group));
+
+        // Batches commit in order, so the last one committing covers the rest.
+        const last = batch;
+        const committed = this.ack === 'anchored' ? new Promise<void>((resolve, reject) => last.waiters.push({ resolve, reject })) : null;
+        committed?.catch(() => {}); // awaited below, unless the WAL write fails first
+        try {
+            await Promise.all(logged);
+        } catch (e) {
+            this.halt(`could not write the WAL: ${(e as Error).message}`, 'store');
+            throw this.halted;
         }
         if (committed) await committed;
     }

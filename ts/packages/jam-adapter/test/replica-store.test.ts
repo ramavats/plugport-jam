@@ -114,6 +114,21 @@ describe('replica store', () => {
         expect(await again.count()).toBe(7);
     });
 
+    it('replays a write that spread over several batches', async () => {
+        const dir = await tmp();
+        const jam = new SimulatedJam(SERVICE);
+        const crashed = await JamAdapter.open(opts(dir, dyingSubmitter(jam, false), { batchWindowMs: 60_000, maxOpsPerBatch: 4 }));
+        await crashed.put('first', b('0'));
+        await crashed.batchWrite(Array.from({ length: 10 }, (_, i) => ({ key: `k${i}`, value: b(String(i)) })), ['first']);
+        const before = await dump(crashed);
+        const kv = await JamAdapter.open(opts(dir, jam, { maxOpsPerBatch: 4 }));
+        expect(await dump(kv)).toEqual(before);
+        await kv.flush();
+        const chain = (await jam.shardState(kv.shard, kv.signer))!;
+        expect(eq(chain.root, kv.anchored.root)).toBe(true);
+        expect(chain.seq).toBe(3n);
+    });
+
     it('drops a torn record at the end of the WAL', async () => {
         const dir = await tmp();
         const jam = new SimulatedJam(SERVICE);

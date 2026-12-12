@@ -45,15 +45,18 @@ if (mode === 'write') {
     const s = await status();
     console.log(`acked ${n} docs; committed seq ${s.committed.seq}, ${s.pendingBatches} batch(es) pending`);
 } else {
-    const count = await c.countDocuments();
+    // The gateway's stats, not countDocuments(): its query path caps results at
+    // 1000 with no getMore, so countDocuments() tops out there (docs/07).
+    const stats = (await (await fetch(`${HTTP}/api/v1/collections/${coll}/stats`)).json()) as { documentCount: number };
+    const count = stats.documentCount;
     console.log(`after restart: ${count} docs (expected ${n})`);
     if (count !== n) throw new Error('documents lost');
     let s = await status();
-    for (let t = 0; t < 60 && s.pendingBatches > 0; t++) {
+    for (let t = 0; t < 300 && s.pendingBatches > 0; t++) {
         await sleep(2000);
         s = await status();
     }
-    if (s.pendingBatches > 0) throw new Error('batches still pending after 120 s');
+    if (s.pendingBatches > 0) throw new Error('batches still pending after 10 min');
     const rpc = new JamRpc(RPC);
     const best = await rpc.bestBlock();
     const raw = await rpc.serviceValue(best.header_hash, s.service, shardStorageKey(fromHex(s.signer), fromHex(s.shard)));

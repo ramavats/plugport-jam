@@ -86,18 +86,19 @@ describe('JamAdapter', () => {
         expect((await jam.shardState(kv.shard, kv.signer))?.seq).toBe(1n);
     });
 
-    it('keeps one batchWrite in a single batch', async () => {
+    it('keeps a batchWrite that fits in one batch together, and spreads a larger one', async () => {
         const { jam, kv } = await setup({ maxOpsPerBatch: 10 });
         for (let i = 0; i < 8; i++) await kv.put(`a${i}`, b('x'));
         // 8 + 5 > 10, so the open batch is sealed first and these 5 go together.
         await kv.batchWrite([0, 1, 2, 3, 4].map((i) => ({ key: `b${i}`, value: b('y') })), []);
         await kv.flush();
         expect((await jam.shardState(kv.shard, kv.signer))?.seq).toBe(2n);
-        await expect(kv.batchWrite(Array.from({ length: 11 }, (_, i) => ({ key: `c${i}`, value: b('z') })), [])).rejects.toThrow(/batch limit/);
-        // Default op limit is 1024 per batch.
-        const dflt = await JamAdapter.open({ serviceId: SERVICE, shardName: 'd', signingSeed: seed(7), submitter: jam, batchWindowMs: 5 });
-        await expect(dflt.batchWrite(Array.from({ length: 1025 }, (_, i) => ({ key: `e${i}`, value: b('z') })), [])).rejects.toThrow(/1024-op/);
-        expect(await kv.has('c0')).toBe(false);
+        // 25 ops with 10 per batch: three consecutive batches.
+        await kv.batchWrite(Array.from({ length: 25 }, (_, i) => ({ key: `c${i}`, value: b('z') })), []);
+        await kv.flush();
+        expect((await jam.shardState(kv.shard, kv.signer))?.seq).toBe(5n);
+        expect(await kv.count('c')).toBe(25);
+        expect(eq((await jam.shardState(kv.shard, kv.signer))!.root, kv.anchored.root)).toBe(true);
     });
 
     it('halts when the chain refuses a batch', async () => {

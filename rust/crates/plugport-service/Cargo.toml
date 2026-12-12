@@ -1,0 +1,12 @@
+[package]
+name = "plugport-service"
+description = "The plugport-kv JAM service: refine and accumulate entry points around plugport-core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plugport-core = { path = "../plugport-core", default-features = false }
+jam-pvm-common = { version = "0.2.0", default-features = false, features = ["service"] }
+jam-types = { version = "0.2.0", default-features = false }
+polkavm-derive = { version = "0.38.0", default-features = false }

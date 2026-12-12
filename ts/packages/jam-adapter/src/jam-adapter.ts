@@ -1,0 +1,386 @@
+// JamAdapter: PlugPort's KVAdapter backed by the plugport-kv JAM service.
+//
+// Reads come from the local replica. Writes are applied to the replica, a
+// Merkle proof is recorded for each one, and they are grouped into a signed
+// batch per slot. Batches go to JAM one at a time, in seq order. See
+// docs/01-architecture.md.
+//
+// Phase 0 scope: one shard per adapter, in-memory replica, no write-ahead log.
+
+import { type Bytes, ZERO, eq, hash, shardId, utf8 } from './bytes.js';
+import { type BatchOp, LIMITS, type SignedBatch, signBatch } from './batch.js';
+import type { DiagnosticAdapter, KVAdapter, KVEntry, ScanOptions } from './kv-types.js';
+import { type Proof, SparseMerkleTree, verifyProof } from './smt.js';
+import type { Submitter } from './submitter.js';
+
+export type AckMode = 'local' | 'anchored';
+
+export interface JamAdapterOptions {
+    serviceId: number;
+    /** Shard this adapter writes. Its id is H("plugport/shard/v1" ‖ name). */
+    shardName: string;
+    /** 32-byte ed25519 seed of the gateway's batch-signing key. */
+    signingSeed: Uint8Array;
+    submitter: Submitter;
+    /** `local` (default): resolve once applied to the replica. `anchored`: once committed on JAM. */
+    ack?: AckMode;
+    /** How long a batch stays open. Defaults to one JAM slot, 6000 ms. */
+    batchWindowMs?: number;
+    maxOpsPerBatch?: number;
+    /** Resubmissions of one batch before the adapter halts. */
+    maxRetries?: number;
+    retryDelayMs?: number;
+}
+
+interface Waiter {
+    resolve: () => void;
+    reject: (e: Error) => void;
+}
+
+interface OpenBatch {
+    ops: BatchOp[];
+    proofs: Proof[];
+    startRoot: Bytes;
+    bytes: number;
+    waiters: Waiter[];
+    timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface SealedBatch {
+    signed: SignedBatch;
+    tree: SparseMerkleTree;
+    waiters: Waiter[];
+}
+
+export interface ProvenRead {
+    value: Buffer | null;
+    proof: Proof;
+    /** Root and seq the proof is against: the latest committed state. */
+    root: Bytes;
+    seq: bigint;
+    /** True if the replica has a newer, not yet committed value for this key. */
+    pending: boolean;
+}
+
+/** Thrown for every write after a batch is refused on-chain: the replica no longer matches JAM. */
+export class AdapterHaltedError extends Error {}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export class JamAdapter implements KVAdapter, DiagnosticAdapter {
+    readonly shard: Bytes;
+    private readonly ack: AckMode;
+    private readonly windowMs: number;
+    private readonly maxOps: number;
+    private readonly maxRetries: number;
+    private readonly retryDelayMs: number;
+
+    // Replica
+    private data = new Map<string, Buffer>();
+    private sortedKeys: string[] = [];
+    private dirty = false;
+    private tree = SparseMerkleTree.empty();
+
+    // Chain view
+    private anchoredTree = SparseMerkleTree.empty();
+    private anchoredSeq = 0n;
+    private nextSeq = 1n;
+
+    private open: OpenBatch | null = null;
+    private queue: SealedBatch[] = [];
+    private pumping: Promise<void> | null = null;
+    private halted: AdapterHaltedError | null = null;
+
+    private constructor(private readonly opts: JamAdapterOptions) {
+        if (opts.signingSeed.length !== 32) throw new Error('signingSeed must be 32 bytes');
+        this.shard = shardId(opts.shardName);
+        this.ack = opts.ack ?? 'local';
+        this.windowMs = opts.batchWindowMs ?? 6000;
+        this.maxOps = Math.min(opts.maxOpsPerBatch ?? LIMITS.maxOps, LIMITS.maxOps);
+        this.maxRetries = opts.maxRetries ?? 5;
+        this.retryDelayMs = opts.retryDelayMs ?? 1000;
+    }
+
+    /**
+     * Open an adapter for a shard. A shard that already has state on-chain
+     * can't be opened yet: rebuilding the replica from DA or a peer snapshot
+     * is phase 4.
+     */
+    static async open(opts: JamAdapterOptions): Promise<JamAdapter> {
+        const a = new JamAdapter(opts);
+        const onChain = await opts.submitter.shardState(a.shard);
+        if (onChain && !eq(onChain.root, ZERO)) {
+            throw new Error(`shard "${opts.shardName}" already has state at seq ${onChain.seq}; replica sync is not implemented yet`);
+        }
+        if (onChain) {
+            a.anchoredSeq = onChain.seq;
+            a.nextSeq = onChain.seq + 1n;
+        }
+        return a;
+    }
+
+    // ---- Reads (replica) ----
+
+    async get(key: string): Promise<Buffer | null> {
+        return this.data.get(key) ?? null;
+    }
+
+    async has(key: string): Promise<boolean> {
+        return this.data.has(key);
+    }
+
+    async scan(options: ScanOptions): Promise<KVEntry[]> {
+        const keys = this.sorted();
+        const { prefix, startKey, endKey, limit, reverse } = options;
+        let lo = 0;
+        let hi = keys.length;
+        if (prefix) {
+            lo = this.lowerBound(prefix);
+            hi = this.lowerBound(prefixEnd(prefix));
+        }
+        if (startKey) lo = Math.max(lo, this.lowerBound(startKey));
+        if (endKey) hi = Math.min(hi, this.lowerBound(endKey));
+        const max = limit ?? Infinity;
+        const out: KVEntry[] = [];
+        if (reverse) {
+            for (let i = hi - 1; i >= lo && out.length < max; i--) out.push({ key: keys[i]!, value: this.data.get(keys[i]!)! });
+        } else {
+            for (let i = lo; i < hi && out.length < max; i++) out.push({ key: keys[i]!, value: this.data.get(keys[i]!)! });
+        }
+        return out;
+    }
+
+    async count(prefix?: string): Promise<number> {
+        if (!prefix) return this.data.size;
+        return this.lowerBound(prefixEnd(prefix)) - this.lowerBound(prefix);
+    }
+
+    /** A read a client can check against the shard's root on JAM. */
+    async getWithProof(key: string): Promise<ProvenRead> {
+        const kh = hash(utf8(key));
+        const proof = this.anchoredTree.prove(kh);
+        const current = this.data.get(key) ?? null;
+        const t = proof.terminal;
+        const anchoredHasKey = t.kind === 'leaf' && eq(t.kh, kh);
+        const matches = current === null ? !anchoredHasKey : anchoredHasKey && eq(t.vh, hash(current));
+        return { value: matches ? current : null, proof, root: this.anchoredTree.root, seq: this.anchoredSeq, pending: !matches };
+    }
+
+    // ---- Writes ----
+
+    async put(key: string, value: Buffer | Uint8Array): Promise<void> {
+        return this.batchWrite([{ key, value }], []);
+    }
+
+    async delete(key: string): Promise<boolean> {
+        const existed = this.data.has(key);
+        await this.batchWrite([], [key]);
+        return existed;
+    }
+
+    async clear(): Promise<void> {
+        await this.batchWrite([], [...this.data.keys()]);
+    }
+
+    /** Atomic: all of it lands in one batch, or (on error) none of it is applied. */
+    async batchWrite(puts: { key: string; value: Buffer | Uint8Array }[], deletes: string[]): Promise<void> {
+        if (this.halted) throw this.halted;
+        const ops: BatchOp[] = [];
+        for (const { key, value } of puts) {
+            const k = utf8(key);
+            if (k.length > LIMITS.maxKeyLen) throw new Error(`key longer than ${LIMITS.maxKeyLen} bytes`);
+            if (value.length > LIMITS.maxValueLen) throw new Error(`value larger than ${LIMITS.maxValueLen} bytes`);
+            ops.push({ op: 'put', key: k, value: new Uint8Array(value) });
+        }
+        // Same order as InMemoryKVStore.batchWrite: puts, then deletes. Deleting
+        // a missing key is a no-op, and the service rejects proofs for those.
+        const willExist = new Set([...puts.map((p) => p.key)]);
+        for (const key of deletes) {
+            if (this.data.has(key) || willExist.has(key)) {
+                ops.push({ op: 'delete', key: utf8(key) });
+                willExist.delete(key);
+            }
+        }
+        if (ops.length === 0) return;
+        if (ops.length > this.maxOps) throw new Error(`batchWrite of ${ops.length} ops exceeds the ${this.maxOps}-op batch limit`);
+
+        const size = ops.reduce((n, o) => n + 9 + o.key.length + (o.op === 'put' ? 4 + o.value.length : 0), 0);
+        // Keep a batchWrite inside one batch so it stays atomic on-chain.
+        if (this.open && (this.open.ops.length + ops.length > this.maxOps || this.open.bytes + size > LIMITS.maxRecordLen - 1024)) {
+            this.seal();
+        }
+        const batch = this.ensureOpen();
+        for (const op of ops) this.apply(op, batch);
+        batch.bytes += size;
+
+        if (this.ack === 'anchored') {
+            await new Promise<void>((resolve, reject) => batch.waiters.push({ resolve, reject }));
+        }
+    }
+
+    /** Seal the open batch and wait until everything submitted so far is committed. */
+    async flush(): Promise<void> {
+        if (this.halted) throw this.halted;
+        this.seal();
+        while (this.pumping) await this.pumping;
+        if (this.halted) throw this.halted;
+    }
+
+    async close(): Promise<void> {
+        await this.flush();
+    }
+
+    // ---- Diagnostics ----
+
+    getKeyCount(): number {
+        return this.data.size;
+    }
+
+    getEstimatedSizeBytes(): number {
+        let n = 0;
+        for (const [k, v] of this.data) n += k.length * 2 + v.length;
+        return n;
+    }
+
+    /** Latest committed seq and root, as the adapter last saw them. */
+    get anchored(): { seq: bigint; root: Bytes } {
+        return { seq: this.anchoredSeq, root: this.anchoredTree.root };
+    }
+
+    get pendingBatches(): number {
+        return this.queue.length + (this.open ? 1 : 0);
+    }
+
+    // ---- Internals ----
+
+    private apply(op: BatchOp, batch: OpenBatch): void {
+        const kh = hash(op.key);
+        batch.proofs.push(this.tree.prove(kh));
+        batch.ops.push(op);
+        const key = new TextDecoder().decode(op.key);
+        if (op.op === 'put') {
+            this.tree = this.tree.put(kh, hash(op.value));
+            if (!this.data.has(key)) this.dirty = true;
+            this.data.set(key, Buffer.from(op.value));
+        } else {
+            this.tree = this.tree.delete(kh);
+            if (this.data.delete(key)) this.dirty = true;
+        }
+    }
+
+    private ensureOpen(): OpenBatch {
+        if (!this.open) {
+            const b: OpenBatch = { ops: [], proofs: [], startRoot: this.tree.root, bytes: 0, waiters: [], timer: null };
+            b.timer = setTimeout(() => {
+                if (this.open === b) this.seal();
+            }, this.windowMs);
+            this.open = b;
+        }
+        return this.open;
+    }
+
+    private seal(): void {
+        const b = this.open;
+        if (!b) return;
+        this.open = null;
+        if (b.timer) clearTimeout(b.timer);
+        if (b.ops.length === 0) {
+            b.waiters.forEach((w) => w.resolve());
+            return;
+        }
+        const signed = signBatch(
+            this.opts.signingSeed,
+            { serviceId: this.opts.serviceId, shard: this.shard, seq: this.nextSeq++, prevRoot: b.startRoot, newRoot: this.tree.root },
+            b.ops,
+            b.proofs,
+        );
+        this.queue.push({ signed, tree: this.tree, waiters: b.waiters });
+        this.kick();
+    }
+
+    private kick(): void {
+        if (this.pumping) return;
+        this.pumping = this.pump().finally(() => {
+            this.pumping = null;
+            // A batch sealed after the loop's last check but before this
+            // callback would otherwise sit in the queue unsent.
+            if (this.queue.length > 0 && !this.halted) this.kick();
+        });
+    }
+
+    private async pump(): Promise<void> {
+        while (this.queue.length > 0 && !this.halted) {
+            const batch = this.queue[0]!;
+            let attempt = 0;
+            for (;;) {
+                const res = await this.opts.submitter.submit(batch.signed);
+                if (res.status === 'committed') {
+                    this.queue.shift();
+                    this.anchoredTree = batch.tree;
+                    this.anchoredSeq = res.seq;
+                    batch.waiters.forEach((w) => w.resolve());
+                    break;
+                }
+                if (res.status === 'retry' && attempt < this.maxRetries) {
+                    attempt++;
+                    await sleep(this.retryDelayMs * attempt);
+                    continue;
+                }
+                this.halt(`batch seq ${batch.signed.header.seq} ${res.status === 'rejected' ? 'rejected' : 'gave up after retries'}: ${res.reason}`);
+                break;
+            }
+        }
+    }
+
+    private halt(reason: string): void {
+        this.halted = new AdapterHaltedError(`JAM adapter halted, replica diverged from chain. ${reason}`);
+        const err = this.halted;
+        for (const b of this.queue) b.waiters.forEach((w) => w.reject(err));
+        this.queue = [];
+        if (this.open) {
+            if (this.open.timer) clearTimeout(this.open.timer);
+            this.open.waiters.forEach((w) => w.reject(err));
+            this.open = null;
+        }
+    }
+
+    private sorted(): string[] {
+        if (this.dirty) {
+            this.sortedKeys = [...this.data.keys()].sort();
+            this.dirty = false;
+        }
+        return this.sortedKeys;
+    }
+
+    private lowerBound(key: string): number {
+        const keys = this.sorted();
+        let lo = 0;
+        let hi = keys.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (keys[mid]! < key) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+}
+
+function prefixEnd(prefix: string): string {
+    return prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+}
+
+/**
+ * Check a ProvenRead against a root read from JAM. `value` null means the
+ * read claims the key is absent.
+ */
+export function verifyRead(root: Bytes, key: string, value: Uint8Array | null, proof: Proof): boolean {
+    const kh = hash(utf8(key));
+    try {
+        verifyProof(root, kh, proof);
+    } catch {
+        return false;
+    }
+    const t = proof.terminal;
+    if (value === null) return t.kind === 'empty' || !eq(t.kh, kh);
+    return t.kind === 'leaf' && eq(t.kh, kh) && eq(t.vh, hash(value));
+}

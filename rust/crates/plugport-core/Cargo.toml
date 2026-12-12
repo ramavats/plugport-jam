@@ -1,0 +1,18 @@
+[package]
+name = "plugport-core"
+description = "PlugPort JAM service logic: codec, sparse Merkle tree, batch verification. No JAM dependency."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+blake2 = { version = "0.10", default-features = false }
+ed25519-dalek = { version = "2.1", default-features = false }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["rand_core"] }
+hex = "0.4"

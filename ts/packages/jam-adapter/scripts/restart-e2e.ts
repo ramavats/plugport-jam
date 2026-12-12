@@ -45,8 +45,8 @@ if (mode === 'write') {
     const s = await status();
     console.log(`acked ${n} docs; committed seq ${s.committed.seq}, ${s.pendingBatches} batch(es) pending`);
 } else {
-    // The gateway's stats, not countDocuments(): its query path caps results at
-    // 1000 with no getMore, so countDocuments() tops out there (docs/07).
+    // The collection's stored count. (Before the cursor fix, countDocuments()
+    // stopped at 1000; see docs/07.)
     const stats = (await (await fetch(`${HTTP}/api/v1/collections/${coll}/stats`)).json()) as { documentCount: number };
     const count = stats.documentCount;
     console.log(`after restart: ${count} docs (expected ${n})`);
